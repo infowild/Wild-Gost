@@ -191,31 +191,19 @@ fetch_url() {
     return 1
 }
 
-# Direct curl (no GitHub-mirror prefix). Use for go.dev / non-GitHub hosts.
-fetch_url_direct() {
-    local url="$1" output="$2"
-    if [ -n "$output" ]; then
-        curl -fL --connect-timeout 20 --max-time 600 "$url" -o "$output" 2>/dev/null && return 0
-    else
-        curl -fsSL --connect-timeout 20 --max-time 120 "$url" 2>/dev/null && return 0
-    fi
-    return 1
-}
-
-# Download a file trying several absolute URLs (first success wins).
-fetch_url_any() {
-    local output="$1"
-    shift
-    local u
-    for u in "$@"; do
-        [ -z "$u" ] && continue
-        echo -e "${DIM}try: $u${NC}"
-        if fetch_url_direct "$u" "$output"; then
-            return 0
-        fi
-        # Also try GH mirrors in case URL is githubusercontent / github
-        if fetch_url "$u" "$output"; then
-            return 0
+fetch_go_archive() {
+    local output="$1" expected="$2" url
+    shift 2
+    for url in "$@"; do
+        [ -n "$url" ] || continue
+        echo "Downloading Go from $url"
+        if curl -fL --progress-bar --proto '=https,file' --proto-redir '=https' \
+            --connect-timeout 10 --speed-limit 1024 --speed-time 25 \
+            --max-time 900 -o "$output" "$url"; then
+            if printf '%s  %s\n' "$expected" "$output" | sha256sum -c -; then
+                return 0
+            fi
+            echo "Rejected Go archive (SHA-256 mismatch)." >&2
         fi
     done
     return 1
@@ -294,9 +282,17 @@ ensure_go_toolchain() {
     esac
     local go_ver="1.26.5"
     local go_file="go${go_ver}.linux-${go_arch}.tar.gz"
-    mkdir -p /tmp/gost_go_install
-    # go.dev is often blocked in Iran; try CN / Aliyun / direct go.dev
-    if ! fetch_url_any /tmp/gost_go_install/go.tgz \
+    # https://go.dev/dl/?mode=json&include=all (Go 1.26.5)
+    local digest stage
+    case "$go_arch" in
+        amd64) digest=5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053 ;;
+        arm64) digest=fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49 ;;
+        386) digest=88c162b204e6eefcc32499453b492e80209f4a4c78c33092636901c540fb0d05 ;;
+    esac
+    stage=$(mktemp -d /usr/local/.wild-go.XXXXXXXX) || return 1
+    if ! fetch_go_archive "$stage/go.tgz" "$digest" \
+        "${GOST_GO_URL:-}" \
+        "https://dl.google.com/go/${go_file}" \
         "https://mirrors.aliyun.com/golang/${go_file}" \
         "https://golang.google.cn/dl/${go_file}" \
         "https://studygolang.com/dl/golang/${go_file}" \
@@ -306,12 +302,26 @@ ensure_go_toolchain() {
         echo -e "  scp /usr/local/bin/gost root@<IRAN_IP>:/tmp/gost-masque-fixed"
         echo -e "  On Iran: Install menu → option 4 (local binary) or:"
         echo -e "  sudo install -m 755 /tmp/gost-masque-fixed /usr/local/bin/gost"
-        rm -rf /tmp/gost_go_install
+        echo "For offline Go installation set GOST_GO_URL=file:///root/$go_file"
+        rm -rf "$stage"
         return 1
     fi
-    rm -rf /usr/local/go
-    tar -C /usr/local -xzf /tmp/gost_go_install/go.tgz
-    rm -rf /tmp/gost_go_install
+    if ! tar -C "$stage" -xzf "$stage/go.tgz" ||
+       ! GOROOT="$stage/go" GOTOOLCHAIN=local "$stage/go/bin/go" version; then
+        rm -rf "$stage"
+        return 1
+    fi
+    if [ -e /usr/local/go ] || [ -L /usr/local/go ]; then
+        mv /usr/local/go "$stage/previous" || return 1
+    fi
+    if ! mv -T "$stage/go" /usr/local/go; then
+        if [ -e "$stage/previous" ] || [ -L "$stage/previous" ]; then
+            mv -T "$stage/previous" /usr/local/go || echo "Backup: $stage/previous" >&2
+        fi
+        return 1
+    fi
+    rm -rf "$stage"
+    hash -r
     # Marker so Uninstall can offer to remove only toolchains we installed.
     touch /usr/local/go/.installed-by-wild-gost 2>/dev/null || true
     export PATH="/usr/local/go/bin:$PATH"
