@@ -541,14 +541,33 @@ install_gost() {
 
 # ---------- helpers ----------
 
+valid_port_number() {
+    [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+validate_forward_address() {
+    local address="$1"
+    local host_port='^([[:alnum:]_.-]+|\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(%[[:alnum:]_.-]+)?\]):[0-9]+$'
+    if [[ "$address" =~ $host_port ]] && valid_port_number "${address##*:}"; then
+        return 0
+    fi
+    echo "Invalid address. Use host:port or [IPv6]:port with a port from 1 to 65535." >&2
+    return 1
+}
+
 validate_listen_port() {
     local port="$1"
-    if [[ ! "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    if ! valid_port_number "$port"; then
         echo -e "${RED}Invalid port!${NC}"
         return 1
     fi
+    port=$((10#$port))
     local port_exists
-    port_exists=$(jq --arg port ":$port" '.services[]? | select(.addr == $port) | .name' "$CONFIG_FILE")
+    port_exists=$(jq --argjson port "$port" '
+        .services[]? |
+        select(((.addr // "") | capture("^:(?<port>[0-9]+)$") | .port | tonumber) == $port) |
+        .name
+    ' "$CONFIG_FILE") || return 1
     if [ -n "$port_exists" ]; then
         echo -e "${RED}Port :$port is already used in the configuration!${NC}"
         return 1
@@ -2278,6 +2297,50 @@ setup_antifilter_menu() {
 
 # (select_transport_preset defined above in anti-filter section)
 
+# A successful systemd restart does not guarantee the requested sockets bound.
+restart_forwarding_service() {
+    local mode="$1" pid sockets remaining attempt
+    shift
+    if ! systemctl restart gost; then
+        echo "Configuration saved, but GOST could not restart. Check: journalctl -u gost -n 40" >&2
+        return 1
+    fi
+    if ! command -v ss >/dev/null 2>&1; then
+        echo "GOST restarted. The listener could not be verified because ss is unavailable." >&2
+        return 0
+    fi
+    for attempt in {1..6}; do
+        pid=$(systemctl show -p MainPID --value gost) || break
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && sockets=$(ss -H -lntup); then
+            remaining=$(awk -v pid="$pid" -v mode="$mode" -v ports="$*" '
+                $0 ~ ("pid=" pid "([,)]|$)") {
+                    address = $5
+                    sub(/^.*:/, "", address)
+                    opened[address, $1] = 1
+                }
+                END {
+                    count = split(ports, requested, " ")
+                    for (i = 1; i <= count; i++) {
+                        port = requested[i]
+                        tcp = opened[port, "tcp"]
+                        udp = opened[port, "udp"]
+                        if (((mode == "tcp" || mode == "1") && !tcp) ||
+                            ((mode == "udp" || mode == "2") && !udp) ||
+                            (mode == "3" && !(tcp && udp)) ||
+                            (mode == "any" && !(tcp || udp))) print port
+                    }
+                }
+            ' <<< "$sockets") || break
+            if [ -z "$remaining" ]; then
+                return 0
+            fi
+        fi
+        sleep 1
+    done
+    echo "Configuration saved, but GOST has not opened all requested listeners on ports: $*. Check: journalctl -u gost -n 40" >&2
+    return 1
+}
+
 setup_remote_port_forward_upstream() {
     require_gost || return 1
     echo -e "${CYAN}--- Add Upstream (Server B) ---${NC}"
@@ -2287,6 +2350,7 @@ setup_remote_port_forward_upstream() {
     prompt_or_back "Listen port (e.g. 443 or 9443)" || return 0
     port="$REPLY_VALUE"
     validate_listen_port "$port" || return 1
+    port=$((10#$port))
     echo -e "1) Relay  2) SOCKS5  3) HTTP  4) MASQUE ${GREEN}(HTTP/3)${NC}  0) Back"
     read -p "Choice [1]: " handler_choice
     [ -z "$handler_choice" ] && handler_choice="1"
@@ -2342,7 +2406,12 @@ setup_remote_port_forward_upstream() {
         --arg loc "$loc_label" \
         '{name:$n,addr:$a,handler:$h,listener:$l,metadata:{wildName:$loc,role:"upstream"}}')
     append_service "$svc" || return 1
-    systemctl restart gost || return 1
+    local socket_type=any
+    case "$LISTENER_TYPE" in
+        http3|udp) socket_type=udp ;;
+        tcp|tls|ws|wss|mws|mwss) socket_type=tcp ;;
+    esac
+    restart_forwarding_service "$socket_type" "$port" || return 1
     echo -e "${GREEN}Upstream '$loc_label' on :$port ($TRANSPORT_LABEL)${NC}"
     if [ "$handler_type" = "masque" ]; then
         echo -e "${CYAN}Entry side: connector=masque, dialer=h3-masque, upstream=${YELLOW}<this-ip>:$port${NC}"
@@ -2385,6 +2454,7 @@ setup_remote_port_forward_entry() {
     prompt_or_back "Listen port" || return 0
     port="$REPLY_VALUE"
     validate_listen_port "$port" || return 1
+    port=$((10#$port))
     echo -e "1) TCP  2) UDP  3) TCP + UDP (MASQUE)  0) Back"
     read -p "Choice [1]: " proto
     [ -z "$proto" ] && proto="1"
@@ -2428,11 +2498,11 @@ setup_remote_port_forward_entry() {
     fi
     prompt_or_back "Upstream host:port (Server B)" || return 0
     upstream_addr="$REPLY_VALUE"
-    [[ ! "$upstream_addr" =~ ^[^[:space:]:]+:[0-9]+$ ]] && { echo -e "${RED}Invalid!${NC}"; return 1; }
+    validate_forward_address "$upstream_addr" || return 1
     prompt_auth || return 1
     prompt_or_back "Target on B (e.g. 127.0.0.1:8080)" || return 0
     target="$REPLY_VALUE"
-    [[ ! "$target" =~ ^[^[:space:]:]+:[0-9]+$ ]] && { echo -e "${RED}Invalid!${NC}"; return 1; }
+    validate_forward_address "$target" || return 1
 
     chain_name="chain-${name}-${port}"
     local svc_name="${name}-p${port}"
@@ -2443,7 +2513,7 @@ setup_remote_port_forward_entry() {
         "$DIALER_TYPE" "$WS_PATH" "$WS_HOST")
     append_entry_config "$proto" "$(jq -cn --argjson c "$ch" '[$c]')" \
         "$(jq -cn --argjson s "$svc" '[$s]')" || return 1
-    systemctl restart gost || return 1
+    restart_forwarding_service "$proto" "$port" || return 1
     echo -e "${GREEN}[$name] :$port -> $upstream_addr -> $target ($TRANSPORT_LABEL)${NC}"
 }
 
@@ -2510,10 +2580,7 @@ setup_multi_port_location_entry() {
         fi
         prompt_or_back "host:port" || { rm -f "$locs_tmp"; return 0; }
         loc_addr="$REPLY_VALUE"
-        if [[ ! "$loc_addr" =~ ^[^[:space:]:]+:[0-9]+$ ]]; then
-            echo -e "${RED}Invalid address!${NC}"
-            continue
-        fi
+        validate_forward_address "$loc_addr" || continue
         prompt_auth || { rm -f "$locs_tmp"; return 1; }
         node_json=$(build_chain_node_json "node-$loc_name" "$loc_addr" "$connector_type" \
             "$USERNAME" "$PASSWORD" "$DIALER_TYPE" "$WS_PATH" "$WS_HOST")
@@ -2554,8 +2621,7 @@ setup_multi_port_location_entry() {
     if [ "$targets_mode" = "2" ]; then
         prompt_or_back "Custom target host:port" || { rm -f "$locs_tmp" "$ports_tmp"; return 0; }
         custom_target="$REPLY_VALUE"
-        [[ ! "$custom_target" =~ ^[^[:space:]:]+:[0-9]+$ ]] && {
-            echo -e "${RED}Invalid target!${NC}"
+        validate_forward_address "$custom_target" || {
             rm -f "$locs_tmp" "$ports_tmp"
             return 1
         }
@@ -2593,7 +2659,8 @@ setup_multi_port_location_entry() {
     fi
 
     # Pre-validate listen ports
-    local base_port loc_idx listen_list=""
+    local base_port loc_idx
+    local -a listen_ports=()
     while read -r base_port; do
         [ -z "$base_port" ] && continue
         if [ "$mode" = "1" ]; then
@@ -2605,21 +2672,21 @@ setup_multi_port_location_entry() {
                     return 1
                 fi
                 validate_listen_port "$listen_port" || { rm -f "$locs_tmp" "$ports_tmp"; return 1; }
-                echo " $listen_list " | grep -q " $listen_port " && {
+                [[ " ${listen_ports[*]} " == *" $listen_port "* ]] && {
                     echo -e "${RED}Duplicate listen port $listen_port${NC}"
                     rm -f "$locs_tmp" "$ports_tmp"
                     return 1
                 }
-                listen_list="$listen_list $listen_port"
+                listen_ports+=("$listen_port")
             done
         else
             validate_listen_port "$base_port" || { rm -f "$locs_tmp" "$ports_tmp"; return 1; }
-            echo " $listen_list " | grep -q " $base_port " && {
+            [[ " ${listen_ports[*]} " == *" $base_port "* ]] && {
                 echo -e "${RED}Duplicate listen port $base_port${NC}"
                 rm -f "$locs_tmp" "$ports_tmp"
                 return 1
             }
-            listen_list="$listen_list $base_port"
+            listen_ports+=("$base_port")
         fi
     done < "$ports_tmp"
 
@@ -2677,7 +2744,7 @@ setup_multi_port_location_entry() {
     rm -f "$locs_tmp" "$ports_tmp"
     append_entry_config "$proto" "$(printf '%s\n' "${chains[@]}" | jq -cs .)" \
         "$(printf '%s\n' "${services[@]}" | jq -cs .)" || return 1
-    systemctl restart gost || return 1
+    restart_forwarding_service "$proto" "${listen_ports[@]}" || return 1
     [ "$proto" != "3" ] || created=$((created * 2))
     echo -e "${GREEN}Created $created service(s) [$group / $TRANSPORT_LABEL]${NC}"
 }
