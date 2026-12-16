@@ -161,9 +161,10 @@ LimitNOFILE=65535
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
-    systemctl enable gost
-    systemctl start gost
+    systemctl daemon-reload || return 1
+    systemctl enable gost || return 1
+    # Use the newly installed binary even when GOST was already running.
+    systemctl restart gost
 }
 
 select_server_location() {
@@ -444,7 +445,7 @@ install_gost_from_local_binary() {
 
 finish_gost_install_wrappers() {
     ensure_config
-    create_systemd_service
+    create_systemd_service || return 1
 
     if [ -f "$0" ] && [ "$0" != "/usr/local/bin/gost-manage.sh" ]; then
         cp "$0" /usr/local/bin/gost-manage.sh
@@ -534,7 +535,7 @@ install_gost() {
             ;;
     esac
 
-    finish_gost_install_wrappers
+    finish_gost_install_wrappers || return 1
     echo -e "${GREEN}GOST install/update finished.${NC}"
 }
 
@@ -623,8 +624,9 @@ prompt_auth() {
     local has_auth
     read -p "Enable authentication (username/password)? (y/n): " has_auth
     if [ "$has_auth" = "y" ] || [ "$has_auth" = "Y" ]; then
-        read -p "Username: " USERNAME
-        read -p "Password: " PASSWORD
+        IFS= read -r -p "Username: " USERNAME
+        IFS= read -r -s -p "Password: " PASSWORD
+        printf '\n'
         if [ -z "$USERNAME" ] || [ -z "$PASSWORD" ]; then
             echo -e "${RED}Username and password cannot be empty!${NC}"
             return 1
