@@ -379,7 +379,7 @@ git_clone_mirrored() {
 # Build gost with MASQUE TCP CONNECT fix (empty Proto on standard CONNECT).
 install_gost_masque_patched() {
     ensure_go_toolchain || return 1
-    echo -e "${CYAN}Cloning go-gost/gost + go-gost/x and applying MASQUE TCP CONNECT patch...${NC}"
+    echo -e "${CYAN}Cloning go-gost/gost + go-gost/x and checking MASQUE TCP and UDP CONNECT fields...${NC}"
     rm -rf /tmp/gost-build /tmp/x-build
     if ! git_clone_mirrored "https://github.com/go-gost/gost.git" /tmp/gost-build; then
         echo -e "${RED}git clone gost failed.${NC}"; return 1
@@ -387,18 +387,30 @@ install_gost_masque_patched() {
     if ! git_clone_mirrored "https://github.com/go-gost/x.git" /tmp/x-build; then
         echo -e "${RED}git clone x failed.${NC}"; return 1
     fi
-    if ! grep -q 'Proto:  "HTTP/3.0"' /tmp/x-build/connector/masque/connector.go 2>/dev/null; then
-        echo -e "${YELLOW}Patch marker not found (upstream may have fixed it). Continuing build anyway.${NC}"
-    else
-        sed -i 's/Proto:  "HTTP\/3.0",/\/\/ wild-gost: empty Proto = standard CONNECT (not Extended CONNECT)/' \
-            /tmp/x-build/connector/masque/connector.go
+    local connector_source=/tmp/x-build/connector/masque/connector.go
+    local legacy_proto='^[[:space:]]*Proto:[[:space:]]*"HTTP/3\.0",'
+    if [ ! -r "$connector_source" ]; then
+        echo -e "${RED}MASQUE connector source is missing.${NC}"
+        return 1
+    fi
+    if grep -Eq "$legacy_proto" "$connector_source"; then
+        sed -Ei '\|^[[:space:]]*Proto:[[:space:]]*"HTTP/3\.0",|s|"HTTP/3\.0"|""|' \
+            "$connector_source" || return 1
         echo -e "${GREEN}Applied MASQUE TCP CONNECT Proto patch.${NC}"
+    else
+        echo "No legacy MASQUE TCP CONNECT field found. This source build uses upstream TCP behavior."
+    fi
+    # Extended CONNECT includes :scheme. quic-go writes it from req.URL.Scheme.
+    local legacy_udp_url='^[[:space:]]*URL:[[:space:]]*&url\.URL\{Path:[[:space:]]*path\},'
+    if grep -Eq "$legacy_udp_url" "$connector_source"; then
+        sed -Ei "/$legacy_udp_url/s/\{Path:/{Scheme: \"https\", Path:/" "$connector_source" || return 1
+        echo -e "${GREEN}Applied MASQUE CONNECT-UDP HTTPS scheme patch.${NC}"
     fi
     (
         cd /tmp/gost-build || exit 1
         export GOPROXY="${GOPROXY:-https://goproxy.cn,direct}"
-        go mod edit -replace=github.com/go-gost/x=/tmp/x-build
-        go mod tidy
+        go mod edit -replace=github.com/go-gost/x=/tmp/x-build || exit 1
+        go mod tidy || exit 1
         CGO_ENABLED=0 go build -ldflags="-s -w" -o /tmp/gost-masque-fixed ./cmd/gost
     ) || {
         echo -e "${RED}Build failed.${NC}"
@@ -409,8 +421,8 @@ install_gost_masque_patched() {
         echo -e "${RED}Patched binary missing after build.${NC}"
         return 1
     fi
-    install -m 755 /tmp/gost-masque-fixed /usr/local/bin/gost
-    echo -e "${GREEN}MASQUE-patched gost installed.${NC}"
+    install -m 755 /tmp/gost-masque-fixed /usr/local/bin/gost || return 1
+    echo -e "${GREEN}GOST source build installed. Verify MASQUE TCP and UDP with live traffic.${NC}"
     /usr/local/bin/gost -V
 }
 
@@ -467,8 +479,7 @@ warn_if_masque_unusable() {
         echo -e "${YELLOW}Install → option 2 (nightly) or 3 (MASQUE-patched build).${NC}"
         return 1
     fi
-    echo -e "${YELLOW}Note: stock nightly may still break TCP CONNECT (H3 error 270).${NC}"
-    echo -e "${YELLOW}For Remote Port Forward over MASQUE, prefer Install → option 3 (patched).${NC}"
+    echo "MASQUE carries TCP streams and UDP datagrams over HTTP/3. Test both with the installed binary."
     return 0
 }
 
@@ -583,7 +594,7 @@ build_chain_multi_nodes() {
     local strategy="${3:-}"
     if [ -n "$strategy" ]; then
         jq -n --arg name "$chain_name" --argjson nodes "$nodes_json" --arg st "$strategy" \
-            '{name: $name, hops: [{name: "hop-0", nodes: $nodes}], selector: {strategy: $st, maxFails: 1, failTimeout: "30s"}}'
+            '{name: $name, hops: [{name: "hop-0", nodes: $nodes, selector: {strategy: $st, maxFails: 1, failTimeout: "30s"}}]}'
     else
         jq -n --arg name "$chain_name" --argjson nodes "$nodes_json" \
             '{name: $name, hops: [{name: "hop-0", nodes: $nodes}]}'
@@ -1341,8 +1352,7 @@ select_transport_preset() {
            TRANSPORT_LABEL="MASQUE"
            TRANSPORT_IS_MASQUE=1
            read -p "SNI / serverName (optional): " WS_HOST
-           echo -e "${YELLOW}MASQUE uses UDP/HTTP3. Open the listen port/udp on Server B firewall.${NC}"
-           echo -e "${YELLOW}Do NOT use listener type h3 (that is PHT, not MASQUE).${NC}"
+           echo -e "${YELLOW}MASQUE carries TCP and UDP over HTTP/3. Allow the listen port over UDP on Server B.${NC}"
            ;;
         *) echo -e "${RED}Invalid!${NC}"; return 1 ;;
     esac
@@ -2292,7 +2302,7 @@ setup_remote_port_forward_upstream() {
             TRANSPORT_IS_MASQUE=1
             WS_PATH=""
             WS_HOST=""
-            echo -e "${GREEN}MASQUE: listener forced to http3 + enableDatagrams (not h3/PHT).${NC}"
+            echo -e "${GREEN}MASQUE: TCP and UDP forwarding over HTTP/3, with datagrams enabled.${NC}"
             echo -e "${YELLOW}Firewall: allow UDP :$port on this server.${NC}"
             ;;
         *) echo -e "${RED}Invalid!${NC}"; return 1 ;;
@@ -2329,12 +2339,39 @@ setup_remote_port_forward_upstream() {
     svc=$(jq -n --arg n "$name" --arg a ":$port" --argjson h "$handler_json" --argjson l "$listener_json" \
         --arg loc "$loc_label" \
         '{name:$n,addr:$a,handler:$h,listener:$l,metadata:{wildName:$loc,role:"upstream"}}')
-    append_service "$svc"
-    restart_gost
+    append_service "$svc" || return 1
+    systemctl restart gost || return 1
     echo -e "${GREEN}Upstream '$loc_label' on :$port ($TRANSPORT_LABEL)${NC}"
     if [ "$handler_type" = "masque" ]; then
         echo -e "${CYAN}Entry side: connector=masque, dialer=h3-masque, upstream=${YELLOW}<this-ip>:$port${NC}"
     fi
+}
+
+# Add entry listeners and their chains together. TCP and UDP may share a port.
+append_entry_config() {
+    local proto="$1" chains="$2" services="$3" staged
+    staged=$(mktemp "${CONFIG_FILE}.XXXXXX") || return 1
+    if jq -e --arg proto "$proto" --slurpfile chain_data <(printf '%s\n' "$chains") \
+        --slurpfile service_data <(printf '%s\n' "$services") '
+        def unique_names: map(.name) | length == (unique | length);
+        $chain_data[0] as $chains | $service_data[0] as $services |
+        ($services | if $proto == "3" then map(
+            (.name += "-tcp"),
+            (.name += "-udp" | .handler.type = "udp" | .listener.type = "udp")
+        ) else . end) as $entries |
+        if ($entries | length) == 0 or ($chains | length) == 0 then
+            error("No entry services or chains to save")
+        else
+            .services = ((.services // []) + $entries) |
+            .chains = ((.chains // []) + $chains) |
+            if (.services | unique_names) and (.chains | unique_names)
+            then . else error("Duplicate service or chain name") end
+        end
+    ' "$CONFIG_FILE" > "$staged" && mv -f "$staged" "$CONFIG_FILE"; then
+        return 0
+    fi
+    rm -f "$staged"
+    return 1
 }
 
 setup_remote_port_forward_entry() {
@@ -2346,13 +2383,14 @@ setup_remote_port_forward_entry() {
     prompt_or_back "Listen port" || return 0
     port="$REPLY_VALUE"
     validate_listen_port "$port" || return 1
-    echo -e "1) TCP  2) UDP  0) Back"
+    echo -e "1) TCP  2) UDP  3) TCP + UDP (MASQUE)  0) Back"
     read -p "Choice [1]: " proto
     [ -z "$proto" ] && proto="1"
     is_back_choice "$proto" && return 0
     case $proto in
         1) handler_type="tcp"; listener_type="tcp" ;;
         2) handler_type="udp"; listener_type="udp" ;;
+        3) handler_type="tcp"; listener_type="tcp" ;;
         *) echo -e "${RED}Invalid!${NC}"; return 1 ;;
     esac
 
@@ -2375,12 +2413,17 @@ setup_remote_port_forward_entry() {
                 connector_type="masque"
                 DIALER_TYPE="h3-masque"
                 TRANSPORT_IS_MASQUE=1
+                TRANSPORT_LABEL="MASQUE"
                 warn_if_masque_unusable || return 1
                 ;;
             *) echo -e "${RED}Invalid!${NC}"; return 1 ;;
         esac
     fi
 
+    if [ "$proto" = "3" ] && [ "$connector_type" != "masque" ]; then
+        echo "Select the MASQUE transport to create both TCP and UDP listeners." >&2
+        return 1
+    fi
     prompt_or_back "Upstream host:port (Server B)" || return 0
     upstream_addr="$REPLY_VALUE"
     [[ ! "$upstream_addr" =~ ^[^[:space:]:]+:[0-9]+$ ]] && { echo -e "${RED}Invalid!${NC}"; return 1; }
@@ -2396,9 +2439,9 @@ setup_remote_port_forward_entry() {
         '{name:$n,addr:$a,handler:{type:$h,chain:$c},listener:{type:$l},forwarder:{nodes:[{name:("target-"+$p),addr:$t}]},metadata:{wildName:$gn,role:"entry"}}')
     ch=$(build_chain_json "$chain_name" "$connector_type" "$upstream_addr" "$USERNAME" "$PASSWORD" \
         "$DIALER_TYPE" "$WS_PATH" "$WS_HOST")
-    append_service "$svc"
-    append_chain "$ch"
-    restart_gost
+    append_entry_config "$proto" "$(jq -cn --argjson c "$ch" '[$c]')" \
+        "$(jq -cn --argjson s "$svc" '[$s]')" || return 1
+    systemctl restart gost || return 1
     echo -e "${GREEN}[$name] :$port -> $upstream_addr -> $target ($TRANSPORT_LABEL)${NC}"
 }
 
@@ -2410,18 +2453,20 @@ setup_multi_port_location_entry() {
     local ports_raw targets_mode loc_count i loc_name loc_addr listen_port target_addr
     local nodes_json node_json chain_name svc_name svc ch created=0
     local locs_tmp ports_tmp
+    local -a services=() chains=()
 
     prompt_config_name "Name" || return 0
     group="$REPLY_VALUE"
     slug="$group"
 
-    echo -e "1) TCP  2) UDP  0) Back"
+    echo -e "1) TCP  2) UDP  3) TCP + UDP (MASQUE)  0) Back"
     read -p "Choice [1]: " proto
     [ -z "$proto" ] && proto="1"
     is_back_choice "$proto" && return 0
     case $proto in
         1) handler_type="tcp"; listener_type="tcp" ;;
         2) handler_type="udp"; listener_type="udp" ;;
+        3) handler_type="tcp"; listener_type="tcp" ;;
         *) echo -e "${RED}Invalid!${NC}"; return 1 ;;
     esac
 
@@ -2444,7 +2489,12 @@ setup_multi_port_location_entry() {
         echo -e "${GREEN}MASQUE multi-entry: connector forced to masque + h3-masque${NC}"
     fi
 
-    locs_tmp=$(mktemp)
+    if [ "$proto" = "3" ] && [ "$connector_type" != "masque" ]; then
+        echo "Select the MASQUE transport to create both TCP and UDP listeners." >&2
+        return 1
+    fi
+
+    locs_tmp=$(mktemp) || return 1
     echo '[]' > "$locs_tmp"
     echo -e "\n${CYAN}Locations (Server B)${NC}"
     loc_count=0
@@ -2452,6 +2502,10 @@ setup_multi_port_location_entry() {
         echo -e "\nLocation #$((loc_count+1))"
         prompt_or_back "Location name (e.g. US)" || { rm -f "$locs_tmp"; return 0; }
         loc_name=$(sanitize_name "$REPLY_VALUE")
+        if jq -e --arg name "$loc_name" 'any(.[]; .loc == $name)' "$locs_tmp" >/dev/null; then
+            echo "Location name '$loc_name' is already in use." >&2
+            continue
+        fi
         prompt_or_back "host:port" || { rm -f "$locs_tmp"; return 0; }
         loc_addr="$REPLY_VALUE"
         if [[ ! "$loc_addr" =~ ^[^[:space:]:]+:[0-9]+$ ]]; then
@@ -2461,8 +2515,12 @@ setup_multi_port_location_entry() {
         prompt_auth || { rm -f "$locs_tmp"; return 1; }
         node_json=$(build_chain_node_json "node-$loc_name" "$loc_addr" "$connector_type" \
             "$USERNAME" "$PASSWORD" "$DIALER_TYPE" "$WS_PATH" "$WS_HOST")
-        jq --argjson n "$node_json" --arg ln "$loc_name" --arg la "$loc_addr" \
-            '. + [{loc: $ln, addr: $la, node: $n}]' "$locs_tmp" > "${locs_tmp}.n" && mv "${locs_tmp}.n" "$locs_tmp"
+        if ! jq --argjson n "$node_json" --arg ln "$loc_name" --arg la "$loc_addr" \
+            '. + [{loc: $ln, addr: $la, node: $n}]' "$locs_tmp" > "${locs_tmp}.n" ||
+           ! mv "${locs_tmp}.n" "$locs_tmp"; then
+            rm -f "$locs_tmp" "${locs_tmp}.n"
+            return 1
+        fi
         loc_count=$((loc_count+1))
         echo -e "${GREEN}Added $loc_name ($loc_addr)${NC}"
         read -p "Add another location? (y/n) [n]: " more
@@ -2476,10 +2534,13 @@ setup_multi_port_location_entry() {
 
     prompt_or_back "Ports (comma-separated, e.g. 8080,8443)" || { rm -f "$locs_tmp"; return 0; }
     ports_raw="$REPLY_VALUE"
-    ports_tmp=$(mktemp)
-    echo "$ports_raw" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -E '^[0-9]+$' > "$ports_tmp" || true
-    if [ ! -s "$ports_tmp" ]; then
-        echo -e "${RED}No valid ports.${NC}"
+    ports_tmp=$(mktemp) || { rm -f "$locs_tmp"; return 1; }
+    if ! jq -ner --arg ports "$ports_raw" '
+        $ports | split(",") | map(gsub("^\\s+|\\s+$"; "")) |
+        if all(.[]; test("^[0-9]{1,5}$") and (tonumber >= 1 and tonumber <= 65535))
+        then .[] | tonumber else error("Invalid port list") end
+    ' > "$ports_tmp"; then
+        echo -e "${RED}Enter comma-separated ports between 1 and 65535.${NC}"
         rm -f "$locs_tmp" "$ports_tmp"
         return 1
     fi
@@ -2501,16 +2562,22 @@ setup_multi_port_location_entry() {
     echo -e "Mode: 1) port per location  2) shared ports + selector"
     read -p "Choice [1]: " mode
     [ -z "$mode" ] && mode="1"
+    if [[ "$mode" != 1 && "$mode" != 2 ]]; then
+        echo "Invalid mode." >&2
+        rm -f "$locs_tmp" "$ports_tmp"
+        return 1
+    fi
     strategy=""
     offset=10000
     if [ "$mode" = "1" ]; then
         read -p "Port offset [10000]: " offset
         [ -z "$offset" ] && offset=10000
-        if [[ ! "$offset" =~ ^[0-9]+$ ]] || [ "$offset" -lt 1 ]; then
+        if [[ ! "$offset" =~ ^[0-9]{1,5}$ ]] || [ "$offset" -lt 1 ] || [ "$offset" -gt 65535 ]; then
             echo -e "${RED}Invalid offset!${NC}"
             rm -f "$locs_tmp" "$ports_tmp"
             return 1
         fi
+        offset=$((10#$offset))
     else
         echo -e "Selector: 1) fifo  2) round  3) rand"
         read -p "Choice [1]: " sc
@@ -2560,7 +2627,7 @@ setup_multi_port_location_entry() {
         nodes_json=$(jq '[.[].node]' "$locs_tmp")
         chain_name="chain-${slug}-multi"
         ch=$(build_chain_multi_nodes "$chain_name" "$nodes_json" "$strategy")
-        append_chain "$ch"
+        chains+=("$ch")
         while read -r base_port; do
             [ -z "$base_port" ] && continue
             if [ -n "$custom_target" ]; then
@@ -2572,9 +2639,9 @@ setup_multi_port_location_entry() {
             svc=$(jq -n --arg n "$svc_name" --arg a ":$base_port" --arg h "$handler_type" --arg l "$listener_type" \
                 --arg c "$chain_name" --arg t "$target_addr" --arg p "$base_port" --arg gn "$group" --arg st "$strategy" \
                 '{name:$n,addr:$a,handler:{type:$h,chain:$c},listener:{type:$l},forwarder:{nodes:[{name:("target-"+$p),addr:$t}]},metadata:{wildName:$gn,role:"entry-multi",mode:"selector",strategy:$st}}')
-            append_service "$svc"
+            services+=("$svc")
             created=$((created+1))
-            echo -e "  ${GREEN}+${NC} $svc_name  :$base_port -> $target_addr"
+            echo "  Planned $svc_name  :$base_port -> $target_addr"
         done < "$ports_tmp"
     else
         for ((loc_idx=0; loc_idx<loc_count; loc_idx++)); do
@@ -2584,7 +2651,7 @@ setup_multi_port_location_entry() {
             chain_name="chain-${slug}-${loc_name}"
             nodes_json=$(jq -n --argjson n "$node_json" '[$n]')
             ch=$(build_chain_multi_nodes "$chain_name" "$nodes_json" "")
-            append_chain "$ch"
+            chains+=("$ch")
             while read -r base_port; do
                 [ -z "$base_port" ] && continue
                 listen_port=$((base_port + loc_idx * offset))
@@ -2598,15 +2665,18 @@ setup_multi_port_location_entry() {
                     --arg c "$chain_name" --arg t "$target_addr" --arg p "$listen_port" \
                     --arg gn "$group" --arg ln "$loc_name" --arg la "$loc_addr" --arg bp "$base_port" \
                     '{name:$n,addr:$a,handler:{type:$h,chain:$c},listener:{type:$l},forwarder:{nodes:[{name:("target-"+$p),addr:$t}]},metadata:{wildName:$gn,role:"entry-multi",mode:"per-location",location:$ln,upstream:$la,basePort:($bp|tonumber)}}')
-                append_service "$svc"
+                services+=("$svc")
                 created=$((created+1))
-                echo -e "  ${GREEN}+${NC} $svc_name  :$listen_port ($loc_name) -> $target_addr"
+                echo "  Planned $svc_name  :$listen_port ($loc_name) -> $target_addr"
             done < "$ports_tmp"
         done
     fi
 
     rm -f "$locs_tmp" "$ports_tmp"
-    restart_gost
+    append_entry_config "$proto" "$(printf '%s\n' "${chains[@]}" | jq -cs .)" \
+        "$(printf '%s\n' "${services[@]}" | jq -cs .)" || return 1
+    systemctl restart gost || return 1
+    [ "$proto" != "3" ] || created=$((created * 2))
     echo -e "${GREEN}Created $created service(s) [$group / $TRANSPORT_LABEL]${NC}"
 }
 
@@ -3615,7 +3685,7 @@ list_tunnels() {
                 if [ "$node_n" -gt 1 ] 2>/dev/null; then
                     upstream=$(jq -r --arg ch "$chain" '
                         .chains[]? | select(.name==$ch) |
-                        ((.hops[0].nodes | map(.addr) | join(",")) + " (" + ((.selector.strategy // "multi")|tostring) + ")")
+                        ((.hops[0].nodes | map(.addr) | join(",")) + " (" + ((.hops[0].selector.strategy // .selector.strategy // "multi")|tostring) + ")")
                     ' "$CONFIG_FILE")
                 else
                     upstream=$(jq -r --arg ch "$chain" '.chains[]? | select(.name==$ch) | .hops[0].nodes[0].addr' "$CONFIG_FILE")
