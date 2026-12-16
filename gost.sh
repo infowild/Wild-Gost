@@ -192,19 +192,51 @@ fetch_url() {
 }
 
 fetch_go_archive() {
-    local output="$1" expected="$2" url
+    local output="$1" expected="$2" url attempt rc part key
+    local cache=/var/cache/wild-gost
+    local -a resume
     shift 2
+    (umask 077 && mkdir -p "$cache") || return 1
     for url in "$@"; do
         [ -n "$url" ] || continue
-        echo "Downloading Go from $url"
-        if curl -fL --progress-bar --proto '=https,file' --proto-redir '=https' \
-            --connect-timeout 10 --speed-limit 1024 --speed-time 25 \
-            --max-time 900 -o "$output" "$url"; then
-            if printf '%s  %s\n' "$expected" "$output" | sha256sum -c -; then
-                return 0
+        # Keep partial downloads separate across mirrors and Go versions.
+        key=$(printf '%s' "$url" | sha256sum) || return 1
+        part="$cache/$expected-${key%% *}.part"
+        for attempt in 1 2 3 4; do
+            resume=()
+            if [ -s "$part" ] && [[ "$url" != file:* ]]; then
+                if printf '%s  %s\n' "$expected" "$part" | sha256sum -c --status; then
+                    mv -f "$part" "$output" || return 1
+                    return 0
+                fi
+                echo "Resuming at $(wc -c < "$part") bytes"
+                resume=(-C -)
             fi
-            echo "Rejected Go archive (SHA-256 mismatch)." >&2
-        fi
+            echo "Downloading Go from $url (attempt $attempt/4)"
+            if curl -fL --progress-bar --proto '=https,file' --proto-redir '=https' \
+                --connect-timeout 12 --speed-limit 256 --speed-time 90 \
+                --max-time 1800 "${resume[@]}" -o "$part" "$url"; then
+                if printf '%s  %s\n' "$expected" "$part" | sha256sum -c -; then
+                    mv -f "$part" "$output" || return 1
+                    return 0
+                fi
+                echo "Rejected Go archive (SHA-256 mismatch)." >&2
+                rm -f "$part"
+                [ "${#resume[@]}" -gt 0 ] || break
+            else
+                rc=$?
+                case "$rc" in
+                    33|36)
+                        [ "${#resume[@]}" -gt 0 ] || break
+                        echo "Resume unsupported. Restarting download."
+                        rm -f "$part" ;;
+                    18|28|52|55|56|92)
+                        [ -s "$part" ] || break
+                        if [ "$attempt" -lt 4 ]; then sleep "$((attempt * 2))"; fi ;;
+                    *) break ;;
+                esac
+            fi
+        done
     done
     return 1
 }
@@ -297,7 +329,7 @@ ensure_go_toolchain() {
         "https://golang.google.cn/dl/${go_file}" \
         "https://studygolang.com/dl/golang/${go_file}" \
         "https://go.dev/dl/${go_file}"; then
-        echo -e "${RED}Failed to download Go toolchain (go.dev / mirrors blocked).${NC}"
+        echo -e "${RED}Go download failed. Retry option 3 to resume cached downloads.${NC}"
         echo -e "${YELLOW}Workaround: build on Server B (Outside), then:${NC}"
         echo -e "  scp /usr/local/bin/gost root@<IRAN_IP>:/tmp/gost-masque-fixed"
         echo -e "  On Iran: Install menu → option 4 (local binary) or:"
