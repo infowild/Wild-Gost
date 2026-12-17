@@ -654,6 +654,29 @@ prompt_auth() {
     return 0
 }
 
+# WebSocket listeners register a path with Go's HTTP ServeMux.
+normalize_websocket_path() {
+    local path="${1:-/ws}"
+    [[ "$path" == /* ]] || path="/$path"
+    if [[ "$path" =~ [[:space:][:cntrl:]] || "$path" == *'?'* ||
+          "$path" == *'#'* || "$path" == *'{'* || "$path" == *'}'* ||
+          "$path" == *'%'* || "$path" == *'\'* || "$path" == *'//'* ||
+          "$path/" == *'/./'* || "$path/" == *'/../'* ]]; then
+        echo "Invalid WebSocket path. Use a literal absolute path such as /ws or /infowild." >&2
+        return 1
+    fi
+    printf '%s\n' "$path"
+}
+
+prompt_websocket_path() {
+    local input
+    IFS= read -r -p "WebSocket path [/ws]: " input || return 1
+    WS_PATH=$(normalize_websocket_path "$input") || return 1
+    if [ -n "$input" ] && [ "$input" != "$WS_PATH" ]; then
+        echo "Using WebSocket path: $WS_PATH"
+    fi
+}
+
 # Sets LISTENER_TYPE, WS_PATH, WS_HOST, TRANSPORT_LABEL
 select_listener_transport() {
     LISTENER_TYPE="tcp"
@@ -700,8 +723,7 @@ select_listener_transport() {
     esac
     case "$LISTENER_TYPE" in
         ws|wss|mws|mwss)
-            read -p "WebSocket path [default: /ws]: " WS_PATH
-            [ -z "$WS_PATH" ] && WS_PATH="/ws"
+            prompt_websocket_path || return 1
             ;;
     esac
     return 0
@@ -754,8 +776,7 @@ select_dialer_transport() {
     esac
     case "$DIALER_TYPE" in
         ws|wss|mws|mwss)
-            read -p "WebSocket path [default: /ws]: " WS_PATH
-            [ -z "$WS_PATH" ] && WS_PATH="/ws"
+            prompt_websocket_path || return 1
             read -p "Host / SNI (optional): " WS_HOST
             ;;
         tls|utls|mtls|h3-masque)
@@ -773,6 +794,7 @@ build_listener_json() {
     local base
     case "$ltype" in
         ws|wss|mws|mwss)
+            path=$(normalize_websocket_path "$path") || return 1
             base=$(jq -n --arg t "$ltype" --arg p "${path:-/ws}" '{type: $t, metadata: {path: $p}}')
             ;;
         http3)
@@ -817,6 +839,7 @@ build_dialer_json() {
             fi
             ;;
         ws|wss|mws|mwss)
+            path=$(normalize_websocket_path "$path") || return 1
             if [ "$insecure" = "insecure" ] && [[ "$dtype" == wss || "$dtype" == mwss ]]; then
                 jq -n --arg t "$dtype" --arg p "${path:-/ws}" --arg h "$host" '
                     {type: $t,
@@ -870,9 +893,14 @@ build_handler_json() {
 }
 
 append_service() {
-    local svc_json="$1"
-    jq --argjson s "$svc_json" '.services += [$s]' "$CONFIG_FILE" > /tmp/gost_config_tmp.json \
-        && mv /tmp/gost_config_tmp.json "$CONFIG_FILE"
+    local svc_json="$1" staged
+    staged=$(mktemp "${CONFIG_FILE}.XXXXXX") || return 1
+    if jq --argjson s "$svc_json" '.services += [$s]' "$CONFIG_FILE" > "$staged" &&
+       mv -f "$staged" "$CONFIG_FILE"; then
+        return 0
+    fi
+    rm -f "$staged"
+    return 1
 }
 
 append_chain() {
@@ -1190,16 +1218,107 @@ setup_reverse_tunnel_client() {
     echo -e "${GREEN}Reverse tunnel client $name started (exposes $target).${NC}"
 }
 
+# Reverse Relay + MWSS: the foreign server binds a public TCP port in Iran.
+setup_reverse_relay_control() {
+    require_gost || return 1
+    echo "--- Reverse Relay + MWSS control (Iran) ---"
+    local name port svc handler listener
+    prompt_config_name "Name" "reverse-control" || return 0
+    name="$REPLY_VALUE"
+    prompt_or_back "Control port [9443]" || return 0
+    port="${REPLY_VALUE:-9443}"
+    validate_listen_port "$port" || return 1
+    port=$((10#$port))
+    validate_forwarding_socket tcp "$port" || return 1
+    prompt_websocket_path || return 1
+    echo "Authentication is required for a public Relay control service with BIND."
+    prompt_auth || return 1
+    if [ -z "$USERNAME" ] || [ -z "$PASSWORD" ]; then
+        echo "Enable authentication and enter a username and password." >&2
+        return 1
+    fi
+    handler=$(build_handler_json relay "$USERNAME" "$PASSWORD" '{"bind":true}') || return 1
+    listener=$(build_listener_json mwss "$WS_PATH") || return 1
+    svc=$(jq -n --arg n "$name-relay-mwss-$port" --arg a ":$port" --arg group "$name" \
+        --argjson h "$handler" --argjson l "$listener" \
+        '{name:$n,addr:$a,handler:$h,listener:$l,metadata:{wildName:$group,role:"reverse-relay-control"}}') || return 1
+    apply_forwarding_config tcp "$port" append_service "$svc" || return 1
+    echo -e "${GREEN}Reverse control is listening on :$port/TCP (Relay + MWSS).${NC}"
+    echo "WebSocket path: $WS_PATH"
+    echo "Allow this control port from the foreign server and create its Reverse Relay node."
+}
+
+setup_reverse_relay_node() {
+    require_gost || return 1
+    echo "--- Reverse Relay + MWSS node (foreign server) ---"
+    local name control_addr port target chain_name node_name started svc ch services chains attempt
+    prompt_config_name "Name" "reverse-usa" || return 0
+    name="$REPLY_VALUE"
+    prompt_or_back "Iran control host:port (e.g. 95.38.198.158:9443)" || return 0
+    control_addr="$REPLY_VALUE"
+    validate_forward_address "$control_addr" || return 1
+    prompt_or_back "Public TCP port to bind on Iran [7443]" || return 0
+    port="${REPLY_VALUE:-7443}"
+    if ! valid_port_number "$port"; then
+        echo "Invalid public port." >&2
+        return 1
+    fi
+    port=$((10#$port))
+    prompt_or_back "Local target on this server [127.0.0.1:$port]" || return 0
+    target="${REPLY_VALUE:-127.0.0.1:$port}"
+    validate_forward_address "$target" || return 1
+    prompt_websocket_path || return 1
+    echo "Use the same authentication as the Iran control service."
+    prompt_auth || return 1
+    if [ -z "$USERNAME" ] || [ -z "$PASSWORD" ]; then
+        echo "The Iran control credentials are required." >&2
+        return 1
+    fi
+
+    chain_name="chain-${name}-rtcp-${port}"
+    node_name="${name}-rtcp-${port}-control"
+    ch=$(build_chain_json "$chain_name" relay "$control_addr" "$USERNAME" "$PASSWORD" mwss "$WS_PATH" "") || return 1
+    ch=$(jq --arg n "$node_name" '.hops[0].nodes[0].name = $n' <<< "$ch") || return 1
+    # Explicit IPv4 wildcard avoids ambiguous ":port" parsing by older RTCP listeners.
+    svc=$(jq -n --arg n "${name}-rtcp-${port}" --arg a "0.0.0.0:$port" \
+        --arg c "$chain_name" --arg t "$target" --arg group "$name" \
+        '{name:$n,addr:$a,handler:{type:"rtcp"},listener:{type:"rtcp",chain:$c},
+          forwarder:{nodes:[{name:"target",addr:$t}]},metadata:{wildName:$group,role:"reverse-relay-node"}}') || return 1
+    chains=$(jq -cn --argjson c "$ch" '[$c]') || return 1
+    services=$(jq -cn --argjson s "$svc" '[$s]') || return 1
+    started=$(date '+%Y-%m-%d %H:%M:%S')
+    apply_forwarding_config remote "" append_entry_config 1 "$chains" "$services" || return 1
+
+    # RTCP listens on Iran, so checking the foreign server's local sockets is incorrect.
+    for attempt in {1..5}; do
+        if journalctl -u gost --since "$started" -o cat --no-pager 2>/dev/null |
+            jq -Rne --arg node "$node_name" --arg p "$port" '
+                any(inputs | fromjson?; .node == $node and
+                    ((.msg // "") | startswith("bind on ") and endswith(":" + $p + "/tcp OK")))
+            ' >/dev/null; then
+            echo -e "${GREEN}Reverse bind confirmed on Iran :$port/TCP -> $target.${NC}"
+            return 0
+        fi
+        sleep 1
+    done
+    echo -e "${YELLOW}Reverse node saved and GOST running, but remote bind has not yet been confirmed.${NC}"
+    echo "GOST will retry. Check the node logs and 'ss -lntp' on Iran for port $port."
+}
+
 setup_reverse_tunnel_menu() {
     while true; do
         echo -e "\n${CYAN}--- Reverse Tunnel ---${NC}"
         echo -e "1) Server (public)"
         echo -e "2) Client (behind NAT)"
+        echo -e "3) Reverse Relay + MWSS control (Iran)"
+        echo -e "4) Reverse Relay + MWSS node (foreign server, TCP)"
         echo -e "0) Back"
         read -p "Choice: " c
         case $c in
             1) setup_reverse_tunnel_server ;;
             2) setup_reverse_tunnel_client ;;
+            3) setup_reverse_relay_control ;;
+            4) setup_reverse_relay_node ;;
             0|q|Q|b|B) return 0 ;;
             *) echo -e "${RED}Invalid!${NC}" ;;
         esac
@@ -1345,10 +1464,10 @@ select_transport_preset() {
     is_back_choice "$c" && return 1
     case $c in
         1) LISTENER_TYPE="mwss"; DIALER_TYPE="mwss"; TRANSPORT_LABEL="MWSS"
-           read -p "WebSocket path [/ws]: " WS_PATH; [ -z "$WS_PATH" ] && WS_PATH="/ws"
+           prompt_websocket_path || return 1
            read -p "Host / SNI (optional): " WS_HOST ;;
         2) LISTENER_TYPE="wss"; DIALER_TYPE="wss"; TRANSPORT_LABEL="WSS"
-           read -p "WebSocket path [/ws]: " WS_PATH; [ -z "$WS_PATH" ] && WS_PATH="/ws"
+           prompt_websocket_path || return 1
            read -p "Host / SNI (optional): " WS_HOST ;;
         3) LISTENER_TYPE="tls"; DIALER_TYPE="tls"; TRANSPORT_LABEL="TLS"
            read -p "SNI / serverName (optional): " WS_HOST ;;
@@ -2297,6 +2416,51 @@ setup_antifilter_menu() {
 
 # (select_transport_preset defined above in anti-filter section)
 
+# Check kernel sockets as well as ports already present in GOST's JSON.
+validate_forwarding_socket() {
+    local mode="$1" port="$2" sockets
+    command -v ss >/dev/null 2>&1 || return 0
+    case "$mode" in
+        1|tcp) sockets=$(ss -H -lnt "sport = :$port") || return 1 ;;
+        2|udp) sockets=$(ss -H -lnu "sport = :$port") || return 1 ;;
+        3) sockets=$(ss -H -lntu "sport = :$port") || return 1 ;;
+        *) return 0 ;;
+    esac
+    if [ -n "$sockets" ]; then
+        echo "Port $port is already occupied ($mode). Select a free port." >&2
+        ss -H -lntup "sport = :$port" >&2
+        return 1
+    fi
+}
+
+# Keep the previous configuration if adding a forwarding service cannot start.
+apply_forwarding_config() {
+    local mode="$1" ports="$2" backup
+    shift 2
+    local -a requested_ports
+    read -r -a requested_ports <<< "$ports"
+    backup=$(mktemp "${CONFIG_FILE}.backup.XXXXXX") || return 1
+    if ! cat "$CONFIG_FILE" > "$backup"; then
+        rm -f "$backup"
+        return 1
+    fi
+    if ! "$@"; then
+        rm -f "$backup"
+        return 1
+    fi
+    if restart_forwarding_service "$mode" "${requested_ports[@]}"; then
+        rm -f "$backup"
+        return 0
+    fi
+    if mv -f "$backup" "$CONFIG_FILE"; then
+        echo "New forwarding configuration failed. Previous configuration restored." >&2
+        systemctl restart gost || echo "Could not restart the previous GOST configuration." >&2
+    else
+        echo "Could not restore previous configuration. Backup: $backup" >&2
+    fi
+    return 1
+}
+
 # A successful systemd restart does not guarantee the requested sockets bound.
 restart_forwarding_service() {
     local mode="$1" pid sockets remaining attempt
@@ -2304,6 +2468,12 @@ restart_forwarding_service() {
     if ! systemctl restart gost; then
         echo "Configuration saved, but GOST could not restart. Check: journalctl -u gost -n 40" >&2
         return 1
+    fi
+    if [ "$mode" = "remote" ]; then
+        # The remote RTCP bind can retry independently of the local service startup.
+        sleep 1
+        systemctl is-active --quiet gost
+        return $?
     fi
     if ! command -v ss >/dev/null 2>&1; then
         echo "GOST restarted. The listener could not be verified because ss is unavailable." >&2
@@ -2405,13 +2575,13 @@ setup_remote_port_forward_upstream() {
     svc=$(jq -n --arg n "$name" --arg a ":$port" --argjson h "$handler_json" --argjson l "$listener_json" \
         --arg loc "$loc_label" \
         '{name:$n,addr:$a,handler:$h,listener:$l,metadata:{wildName:$loc,role:"upstream"}}')
-    append_service "$svc" || return 1
     local socket_type=any
     case "$LISTENER_TYPE" in
-        http3|udp) socket_type=udp ;;
+        http3|udp|quic|kcp|dtls) socket_type=udp ;;
         tcp|tls|ws|wss|mws|mwss) socket_type=tcp ;;
     esac
-    restart_forwarding_service "$socket_type" "$port" || return 1
+    validate_forwarding_socket "$socket_type" "$port" || return 1
+    apply_forwarding_config "$socket_type" "$port" append_service "$svc" || return 1
     echo -e "${GREEN}Upstream '$loc_label' on :$port ($TRANSPORT_LABEL)${NC}"
     if [ "$handler_type" = "masque" ]; then
         echo -e "${CYAN}Entry side: connector=masque, dialer=h3-masque, upstream=${YELLOW}<this-ip>:$port${NC}"
@@ -2511,9 +2681,9 @@ setup_remote_port_forward_entry() {
         '{name:$n,addr:$a,handler:{type:$h,chain:$c},listener:{type:$l},forwarder:{nodes:[{name:("target-"+$p),addr:$t}]},metadata:{wildName:$gn,role:"entry"}}')
     ch=$(build_chain_json "$chain_name" "$connector_type" "$upstream_addr" "$USERNAME" "$PASSWORD" \
         "$DIALER_TYPE" "$WS_PATH" "$WS_HOST")
-    append_entry_config "$proto" "$(jq -cn --argjson c "$ch" '[$c]')" \
-        "$(jq -cn --argjson s "$svc" '[$s]')" || return 1
-    restart_forwarding_service "$proto" "$port" || return 1
+    validate_forwarding_socket "$proto" "$port" || return 1
+    apply_forwarding_config "$proto" "$port" append_entry_config "$proto" \
+        "$(jq -cn --argjson c "$ch" '[$c]')" "$(jq -cn --argjson s "$svc" '[$s]')" || return 1
     echo -e "${GREEN}[$name] :$port -> $upstream_addr -> $target ($TRANSPORT_LABEL)${NC}"
 }
 
@@ -2742,9 +2912,12 @@ setup_multi_port_location_entry() {
     fi
 
     rm -f "$locs_tmp" "$ports_tmp"
-    append_entry_config "$proto" "$(printf '%s\n' "${chains[@]}" | jq -cs .)" \
+    for listen_port in "${listen_ports[@]}"; do
+        validate_forwarding_socket "$proto" "$listen_port" || return 1
+    done
+    apply_forwarding_config "$proto" "${listen_ports[*]}" append_entry_config "$proto" \
+        "$(printf '%s\n' "${chains[@]}" | jq -cs .)" \
         "$(printf '%s\n' "${services[@]}" | jq -cs .)" || return 1
-    restart_forwarding_service "$proto" "${listen_ports[@]}" || return 1
     [ "$proto" != "3" ] || created=$((created * 2))
     echo -e "${GREEN}Created $created service(s) [$group / $TRANSPORT_LABEL]${NC}"
 }
