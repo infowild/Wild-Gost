@@ -6,8 +6,8 @@ Infowild Tunnel is a modified distribution of upstream [Rakhsh](https://github.c
 - `brand.py` brands the CLI, panel and default paths while preserving protocol compatibility and upstream attribution.
 - `build.sh` applies the patch and builds both binaries with the pinned lock file. Tagged Wild-Gost releases build static Linux amd64/arm64 assets, SHA-256 files and matching source archives.
 - `package.sh` creates a self-contained offline installation bundle for each static release architecture.
-- `manage.sh` integrates the independent core with Wild-Gost, creates or joins tunnels from one private setup link, validates configs before starting, isolates systemd units and sockets, and manages install/update/rollback and removals.
-- `test-manager.sh` tests generation, setup-link join, real loopback traffic, configuration isolation, error rollback and checksum enforcement with a real Infowild Tunnel binary and simulated systemctl.
+- `manage.sh` integrates the independent core with Wild-Gost, creates or joins tunnels from one private setup link, validates configs before starting, isolates systemd units and sockets, supports multiple exit locations with independent TCP/UDP forwards, checks conflicting local listeners, and manages install/update/rollback and removals.
+- `test-manager.sh` tests generation, setup-link join, real loopback traffic across three independent exits (reverse and direct) and seven TCP/UDP routes, failure isolation, port conflict detection, error rollback and checksum enforcement with a real Infowild Tunnel binary and simulated systemctl.
 - `test-control.py` tests the patched panel login, token, private config and rate-limit behavior via local HTTPS.
 - `test-datagram.py` tests both socket-based Shabdiz carriers with UDP echo traffic.
 

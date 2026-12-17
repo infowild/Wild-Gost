@@ -4347,19 +4347,20 @@ show_raw_config() {
 # ---------- independently managed Infowild Tunnel ----------
 
 infowild_tunnel_menu() (
-    local script_dir helper work file rc revision="" cached_revision=""
+    local script_dir helper work file rc revision="manager-v0.2.1" cached_revision="" digest
     local installed_dir=/usr/local/lib/wild-gost/infowild-tunnel
     script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || return 1
     helper="$script_dir/cores/infowild-tunnel/manage.sh"
     if [ -f "$0" ]; then
-        revision=$(sha256sum "$0" 2>/dev/null) || revision=""
-        revision=${revision%% *}
+        if digest=$(sha256sum "$0" 2>/dev/null); then
+            revision=${digest%% *}
+        fi
     fi
     if [ -r "$installed_dir/menu.sha256" ]; then
         IFS= read -r cached_revision < "$installed_dir/menu.sha256" || true
     fi
     if [ ! -r "$helper" ] && [ -r "$installed_dir/manage.sh" ] &&
-       { [ -z "$revision" ] || [ "$revision" = "$cached_revision" ]; }; then
+       [ "$revision" = "$cached_revision" ]; then
         helper="$installed_dir/manage.sh"
     fi
     if [ ! -r "$helper" ]; then
@@ -4432,7 +4433,7 @@ main_menu() {
         echo -e "7) Logs"
         echo -e "8) Advanced"
         echo -e "9) Uninstall"
-        echo -e "${CYAN}10) Infowild Tunnel${NC} — create / join tunnel"
+        echo -e "${CYAN}10) Infowild Tunnel${NC} — create / join, multi-location / multi-port"
         echo -e "0) Exit"
         echo -e "---------------------------------------------"
         read -p "Choice: " choice

@@ -41,7 +41,7 @@ sudo wild gost
 
 ### Infowild Tunnel
 
-از گزینهٔ ۱۰ منوی اصلی، یک تونل مستقیم یا معکوس بساز و با لینک خصوصی در سرور دوم Join کن. [راهنمای نصب و تونل Infowild Tunnel](docs/fa/15-infowild-tunnel.md)
+از گزینهٔ ۱۰ منوی اصلی، تونل مستقیم یا معکوس، چند پورت برای هر خروج و چند سرور خارج مستقل بساز و هر سرور را با لینک خصوصی خودش Join کن. [راهنمای نصب و تونل Infowild Tunnel](docs/fa/15-infowild-tunnel.md)
 
 ### معماری‌ها
 
@@ -241,7 +241,7 @@ sudo wild gost
 
 ### Infowild Tunnel
 
-Open main menu option 10 to create a direct or reverse tunnel and join the second server using a private setup link. [Infowild Tunnel installation and tunnel guide](docs/en/15-infowild-tunnel.md)
+Open main menu option 10 to create direct or reverse tunnels, multiple port forwards per exit, or several independent foreign locations with private setup links. [Infowild Tunnel installation and tunnel guide](docs/en/15-infowild-tunnel.md)
 
 ### Architectures
 

@@ -141,6 +141,248 @@ printf 'direct-entry\n%s\n' "$direct_link" | rk_join_tunnel
 grep -q '^dial = "entry"$' "$RK_CONFIG_DIR/direct-entry.toml"
 grep -q '^listen = "127.0.0.1:17101"$' "$RK_CONFIG_DIR/direct-entry.toml"
 
+# One Iran entry can create several independent locations, each with multiple mappings.
+multi=$(rk_create_locations <<'EOF'
+127.0.0.1
+de
+17200
+2
+4
+17201=127.0.0.1:17210
+17202=127.0.0.1:17211/both
+
+y
+nl
+17300
+3
+tcp
+4
+17301=127.0.0.1:17310
+17302=127.0.0.1:17311/udp
+
+n
+EOF
+)
+mapfile -t multi_links < <(printf '%s\n' "$multi" | grep '^infowild-tunnel://')
+[[ ${#multi_links[@]} -eq 2 ]]
+printf 'de-exit\n%s\n' "${multi_links[0]}" | rk_join_tunnel
+printf 'nl-exit\n%s\n' "${multi_links[1]}" | rk_join_tunnel
+[[ $(rk_role "$RK_CONFIG_DIR/de.toml") == entry ]]
+[[ $(rk_role "$RK_CONFIG_DIR/nl.toml") == entry ]]
+[[ $(rk_role "$RK_CONFIG_DIR/de-exit.toml") == exit ]]
+[[ $(rk_role "$RK_CONFIG_DIR/nl-exit.toml") == exit ]]
+[[ $(grep -c '^\[\[forward\]\]' "$RK_CONFIG_DIR/de.toml") == 3 ]]
+[[ $(grep -c '^\[\[forward\]\]' "$RK_CONFIG_DIR/nl.toml") == 2 ]]
+grep -q 'tunnel_connect = "127.0.0.1:17200"' "$RK_CONFIG_DIR/de-exit.toml"
+grep -q 'tunnel_connect = "127.0.0.1:17300"' "$RK_CONFIG_DIR/nl-exit.toml"
+listing=$(rk_list)
+grep -q 'de .*tcp 0.0.0.0:17201' <<< "$listing"
+grep -q 'nl .*udp 0.0.0.0:17302' <<< "$listing"
+
+# A direct-mode foreign listener can be joined on the same Iran entry alongside
+# the reverse locations, with its own independent multi-port mappings.
+direct_multi=$(rk_create_tunnel <<'EOF'
+ca-exit
+2
+127.0.0.1:17450
+3
+tcp
+4
+17451=127.0.0.1:17460
+17452=127.0.0.1:17461/udp
+
+EOF
+)
+ca_link=$(printf '%s\n' "$direct_multi" | grep '^infowild-tunnel://')
+printf 'ca\n%s\n' "$ca_link" | rk_join_tunnel
+[[ $(rk_role "$RK_CONFIG_DIR/ca.toml") == entry ]]
+grep -q '^dial = "entry"$' "$RK_CONFIG_DIR/ca.toml"
+[[ $(grep -c '^\[\[forward\]\]' "$RK_CONFIG_DIR/ca.toml") == 2 ]]
+
+python3 - "$RK_BIN" "$RK_CONFIG_DIR" "$test_dir" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import os
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+
+class TaggedTCP(socketserver.BaseRequestHandler):
+    def handle(self):
+        payload = bytearray()
+        while data := self.request.recv(65536):
+            payload.extend(data)
+        self.request.sendall(self.server.tag + payload)
+
+class TCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+class TaggedUDP(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        sock.sendto(self.server.tag + data, self.client_address)
+
+binary, config_dir, scratch = sys.argv[1:]
+config_dir = Path(config_dir)
+scratch = Path(scratch)
+# Each target emits a different prefix. A response from another location fails.
+flows = [
+    ("tcp", 17201, 17210, b"DE-PORT1:"),
+    ("tcp", 17202, 17211, b"DE-PORT2-TCP:"),
+    ("udp", 17202, 17211, b"DE-PORT2-UDP:"),
+    ("tcp", 17301, 17310, b"NL-PORT1:"),
+    ("udp", 17302, 17311, b"NL-PORT2-UDP:"),
+    ("tcp", 17451, 17460, b"CA-DIRECT-TCP:"),
+    ("udp", 17452, 17461, b"CA-DIRECT-UDP:"),
+]
+servers, processes = [], []
+
+def verify(flow):
+    proto, entry, _, tag = flow
+    payload = os.urandom(256)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+            with socket.socket(socket.AF_INET, kind) as client:
+                client.settimeout(1)
+                client.connect(("127.0.0.1", entry))
+                client.sendall(payload)
+                if proto == "tcp":
+                    client.shutdown(socket.SHUT_WR)
+                    response = bytearray()
+                    while len(response) < len(tag) + len(payload):
+                        chunk = client.recv(65536)
+                        if not chunk:
+                            break
+                        response.extend(chunk)
+                else:
+                    response = client.recv(65536)
+                if response:
+                    assert response == tag + payload, f"Misrouted or corrupted traffic on {proto}/{entry}"
+                    return f"{proto}/{entry} -> {tag.decode()} PASS"
+        except OSError:
+            pass
+        if any(process.poll() is not None for process in processes):
+            raise RuntimeError("A multi-location peer exited early")
+        time.sleep(0.1)
+    raise RuntimeError(f"No response on {proto}/{entry}")
+
+try:
+    for proto, _, target, tag in flows:
+        if proto == "tcp":
+            server = TCPServer(("127.0.0.1", target), TaggedTCP)
+        else:
+            server = socketserver.UDPServer(("127.0.0.1", target), TaggedUDP)
+        server.tag = tag
+        servers.append(server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    for name in ("de", "nl", "ca", "de-exit", "nl-exit", "ca-exit"):
+        config = scratch / f"multi-{name}.toml"
+        text = (config_dir / f"{name}.toml").read_text()
+        config.write_text(text.replace(f"/run/infowild-tunnel-{name}.sock", str(scratch / f"{name}.sock")))
+        processes.append(subprocess.Popen([binary, "run", "-c", str(config)],
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    with ThreadPoolExecutor(max_workers=len(flows)) as pool:
+        for result in pool.map(verify, flows):
+            print(result)
+    retired = processes.pop(3)  # DE exit; the other entry and exit services remain running
+    retired.terminate()
+    retired.wait(timeout=5)
+    for flow in flows:
+        if flow[3].startswith((b"NL", b"CA")):
+            print("DE exit stopped; " + verify(flow))
+finally:
+    for process in processes:
+        process.terminate()
+    for process in processes:
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+PY
+
+# A user port or a transport port cannot be reused by another managed location.
+assert_fails rk_create_tunnel 127.0.0.1 <<'EOF'
+conflict-forward
+17400
+3
+tcp
+1
+17201
+127.0.0.1:17410
+EOF
+[[ ! -e $RK_CONFIG_DIR/conflict-forward.toml ]]
+assert_fails rk_create_tunnel 127.0.0.1 <<'EOF'
+conflict-tunnel
+17200
+3
+tcp
+1
+17401
+127.0.0.1:17410
+EOF
+[[ ! -e $RK_CONFIG_DIR/conflict-tunnel.toml ]]
+assert_fails rk_create_tunnel 127.0.0.1 <<'EOF'
+conflict-inside
+17400
+3
+tcp
+4
+17401=127.0.0.1:17410
+17401=127.0.0.1:17411/tcp
+
+EOF
+[[ ! -e $RK_CONFIG_DIR/conflict-inside.toml ]]
+
+# Direct creation must also reject duplicate user ports before sending a join
+# link, even though the duplicate entry listeners would run on the other host.
+assert_fails rk_create_tunnel <<'EOF'
+conflict-direct
+2
+127.0.0.1:17400
+3
+tcp
+4
+17401=127.0.0.1:17410
+17401=127.0.0.1:17411/tcp
+
+EOF
+[[ ! -e $RK_CONFIG_DIR/conflict-direct.toml ]]
+
+# A non-core listener is rejected as well (the kernel socket inventory is mocked).
+ss() {
+    if [[ "$*" == "-H -ltn" ]]; then
+        printf 'LISTEN 0 128 0.0.0.0:17401 0.0.0.0:*\n'
+    fi
+    return 0
+}
+assert_fails rk_create_tunnel 127.0.0.1 <<'EOF'
+conflict-system
+17400
+3
+tcp
+1
+17401
+127.0.0.1:17410
+EOF
+unset -f ss
+[[ ! -e $RK_CONFIG_DIR/conflict-system.toml ]]
+
+# Reserved ports also protect stopped tunnels, because config files are checked
+# before the systemctl start operation.
+assert_fails rk_activate_config conflict-config "$RK_CONFIG_DIR/de.toml"
+[[ ! -e $RK_CONFIG_DIR/conflict-config.toml ]]
+
 # Invalid configs and duplicate names must not alter installed configurations.
 cp "$RK_CONFIG_DIR/near.toml" "$test_dir/original.toml"
 printf 'role = "entry"\n' > "$test_dir/bad.toml"
@@ -156,8 +398,9 @@ EOF
 [[ ! -e $RK_CONFIG_DIR/bad-link.toml ]]
 
 # A service failure rolls back the newly created configuration.
+sed -e 's/:17000/:17500/g' -e 's/:17001/:17501/g' -e 's/:17002/:17502/g' "$test_dir/original.toml" > "$test_dir/service-failure.toml"
 FAIL_SERVICE=1
-assert_fails rk_activate_config failed "$test_dir/original.toml"
+assert_fails rk_activate_config failed "$test_dir/service-failure.toml"
 unset FAIL_SERVICE
 [[ ! -e $RK_CONFIG_DIR/failed.toml ]]
 grep -q 'disable --now infowild-tunnel@failed.service' "$test_dir/systemctl.log"
