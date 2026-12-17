@@ -18,22 +18,22 @@ repo_dir=$(cd -- "$core_dir/../.." && pwd)
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-bundle=$work/wild-gost-rakhsh
-mkdir -p "$bundle/cores/rakhsh" "$bundle/rakhsh-bin"
+bundle=$work/infowild-tunnel
+mkdir -p "$bundle/cores/infowild-tunnel" "$bundle/tunnel-bin"
 install -m 0755 "$repo_dir/gost.sh" "$bundle/gost.sh"
 install -m 0644 "$repo_dir/LICENSE" "$bundle/LICENSE"
-for file in manage.sh build.sh fixes.patch LICENSE README.md; do
-    install -m 0644 "$core_dir/$file" "$bundle/cores/rakhsh/$file"
+for file in manage.sh build.sh fixes.patch brand.py LICENSE README.md; do
+    install -m 0644 "$core_dir/$file" "$bundle/cores/infowild-tunnel/$file"
 done
 for lang in en fa; do
-    sed 's#../../cores/rakhsh/README.md#cores/rakhsh/README.md#g' \
-        "$repo_dir/docs/$lang/15-rakhsh-core.md" > "$bundle/README.$lang.md"
+    sed 's#../../cores/infowild-tunnel/README.md#cores/infowild-tunnel/README.md#g' \
+        "$repo_dir/docs/$lang/15-infowild-tunnel.md" > "$bundle/README.$lang.md"
 done
-for asset in "wild-rakhsh-linux-$arch" "wild-rakhsh-control-linux-$arch" "wild-rakhsh-source-linux-$arch.tar.gz"; do
+for asset in "infowild-tunnel-linux-$arch" "infowild-tunnel-control-linux-$arch" "infowild-tunnel-source-linux-$arch.tar.gz"; do
     ( cd "$build_dir"; sha256sum --strict -c "$asset.sha256" )
-    install -m 0644 "$build_dir/$asset" "$build_dir/$asset.sha256" "$bundle/rakhsh-bin/"
+    install -m 0644 "$build_dir/$asset" "$build_dir/$asset.sha256" "$bundle/tunnel-bin/"
 done
-tar -czf "$output" -C "$work" wild-gost-rakhsh
+tar -czf "$output" -C "$work" infowild-tunnel
 ( cd "$output_dir"; sha256sum "$(basename -- "$output")" > "$(basename -- "$output").sha256" )
 printf 'Offline archive: %s\n' "$output"
 

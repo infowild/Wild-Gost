@@ -3,10 +3,11 @@
 set -euo pipefail
 
 if [[ $# -ne 1 || ! -x $1 ]]; then
-    echo "Usage: $0 /path/to/wild-rakhsh" >&2
+    echo "Usage: $0 /path/to/infowild-tunnel" >&2
     exit 2
 fi
 binary=$(realpath "$1")
+[[ $("$binary" --version) == "infowild-tunnel 0.2.0" ]]
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=manage.sh
 source "$script_dir/manage.sh"
@@ -15,7 +16,7 @@ test_dir=$(mktemp -d)
 trap 'rm -rf -- "$test_dir"' EXIT
 RK_BIN=$binary
 RK_CONFIG_DIR=$test_dir/config
-RK_UNIT_FILE=$test_dir/systemd/wild-rakhsh@.service
+RK_UNIT_FILE=$test_dir/systemd/infowild-tunnel@.service
 mkdir -p "$test_dir/systemd"
 
 systemctl() {
@@ -40,27 +41,27 @@ near
 127.0.0.1:17002
 EOF
 )
-link=$(printf '%s\n' "$created" | grep '^wild-rakhsh://')
+link=$(printf '%s\n' "$created" | grep '^infowild-tunnel://')
 [[ $(rk_role "$RK_CONFIG_DIR/near.toml") == entry ]]
 [[ -s $RK_UNIT_FILE ]]
 grep -q '^resume = true$' "$RK_CONFIG_DIR/near.toml"
 grep -q '^carrier = "tcp"$' "$RK_CONFIG_DIR/near.toml"
 grep -q 'carrier = "quicv2"' "$RK_CONFIG_DIR/near.toml"
-grep -q '^control_socket = "/run/wild-rakhsh-near.sock"$' "$RK_CONFIG_DIR/near.toml"
+grep -q '^control_socket = "/run/infowild-tunnel-near.sock"$' "$RK_CONFIG_DIR/near.toml"
 [[ $(stat -c '%a' "$RK_CONFIG_DIR/near.toml") == 600 ]]
 
 # The second node joins using only the setup link and a name.
 printf 'far\n%s\n' "$link" | rk_join_tunnel
 [[ $(rk_role "$RK_CONFIG_DIR/far.toml") == exit ]]
-grep -q '^control_socket = "/run/wild-rakhsh-far.sock"$' "$RK_CONFIG_DIR/far.toml"
+grep -q '^control_socket = "/run/infowild-tunnel-far.sock"$' "$RK_CONFIG_DIR/far.toml"
 "$RK_BIN" check -c "$RK_CONFIG_DIR/far.toml" >/dev/null
-grep -q 'enable --now wild-rakhsh@near.service' "$test_dir/systemctl.log"
-grep -q 'enable --now wild-rakhsh@far.service' "$test_dir/systemctl.log"
+grep -q 'enable --now infowild-tunnel@near.service' "$test_dir/systemctl.log"
+grep -q 'enable --now infowild-tunnel@far.service' "$test_dir/systemctl.log"
 
 # Start the actual pair created by the manager and send data end to end.
 # Keep test status sockets inside the private scratch directory.
-sed "s|/run/wild-rakhsh-near.sock|$test_dir/near.sock|" "$RK_CONFIG_DIR/near.toml" > "$test_dir/near.toml"
-sed "s|/run/wild-rakhsh-far.sock|$test_dir/far.sock|" "$RK_CONFIG_DIR/far.toml" > "$test_dir/far.toml"
+sed "s|/run/infowild-tunnel-near.sock|$test_dir/near.sock|" "$RK_CONFIG_DIR/near.toml" > "$test_dir/near.toml"
+sed "s|/run/infowild-tunnel-far.sock|$test_dir/far.sock|" "$RK_CONFIG_DIR/far.toml" > "$test_dir/far.toml"
 python3 - "$RK_BIN" "$test_dir/near.toml" "$test_dir/far.toml" <<'PY'
 import os
 import socket
@@ -133,7 +134,7 @@ tcp
 127.0.0.1:17101
 EOF
 )
-direct_link=$(printf '%s\n' "$created" | grep '^wild-rakhsh://')
+direct_link=$(printf '%s\n' "$created" | grep '^infowild-tunnel://')
 [[ $(rk_role "$RK_CONFIG_DIR/direct-exit.toml") == exit ]]
 printf 'direct-entry\n%s\n' "$direct_link" | rk_join_tunnel
 [[ $(rk_role "$RK_CONFIG_DIR/direct-entry.toml") == entry ]]
@@ -150,7 +151,7 @@ cmp "$test_dir/original.toml" "$RK_CONFIG_DIR/near.toml"
 assert_fails rk_activate_config '../escape' "$test_dir/original.toml"
 assert_fails rk_join_tunnel <<'EOF'
 bad-link
-wild-rakhsh://not-valid!!!
+infowild-tunnel://not-valid!!!
 EOF
 [[ ! -e $RK_CONFIG_DIR/bad-link.toml ]]
 
@@ -159,7 +160,7 @@ FAIL_SERVICE=1
 assert_fails rk_activate_config failed "$test_dir/original.toml"
 unset FAIL_SERVICE
 [[ ! -e $RK_CONFIG_DIR/failed.toml ]]
-grep -q 'disable --now wild-rakhsh@failed.service' "$test_dir/systemctl.log"
+grep -q 'disable --now infowild-tunnel@failed.service' "$test_dir/systemctl.log"
 
 # Fail closed on a missing/mismatched checksum.
 printf 'binary\n' > "$test_dir/asset"
@@ -172,16 +173,16 @@ assert_fails rk_verify_asset "$test_dir/asset"
 # Verify installation and binary rollback without touching real system paths.
 asset_dir=$(dirname -- "$binary")
 arch=$(rk_arch)
-if [[ -f $asset_dir/wild-rakhsh-control-linux-$arch.sha256 ]]; then
+if [[ -f $asset_dir/infowild-tunnel-control-linux-$arch.sha256 ]]; then
     mkdir -p "$test_dir/bin" "$test_dir/update"
-    RK_BIN=$test_dir/bin/wild-rakhsh
-    RK_CONTROL=$test_dir/bin/wild-rakhsh-control
+    RK_BIN=$test_dir/bin/infowild-tunnel
+    RK_CONTROL=$test_dir/bin/infowild-tunnel-control
     RK_CONFIG_DIR=$test_dir/install-config
     rk_install_binaries "$asset_dir"
-    cmp "$RK_BIN" "$asset_dir/wild-rakhsh-linux-$arch"
-    cmp "$RK_CONTROL" "$asset_dir/wild-rakhsh-control-linux-$arch"
+    cmp "$RK_BIN" "$asset_dir/infowild-tunnel-linux-$arch"
+    cmp "$RK_CONTROL" "$asset_dir/infowild-tunnel-control-linux-$arch"
     cp "$test_dir/original.toml" "$RK_CONFIG_DIR/upgrade.toml"
-    for tool in wild-rakhsh wild-rakhsh-control; do
+    for tool in infowild-tunnel infowild-tunnel-control; do
         candidate="$test_dir/update/$tool-linux-$arch"
         printf '#!/bin/sh\nprintf "candidate binary\\n"\n' > "$candidate"
         ( cd "$test_dir/update"; sha256sum "$tool-linux-$arch" > "$tool-linux-$arch.sha256" )
@@ -189,8 +190,8 @@ if [[ -f $asset_dir/wild-rakhsh-control-linux-$arch.sha256 ]]; then
     FAIL_RESTART=1
     assert_fails rk_install_binaries "$test_dir/update"
     unset FAIL_RESTART
-    cmp "$RK_BIN" "$asset_dir/wild-rakhsh-linux-$arch"
-    cmp "$RK_CONTROL" "$asset_dir/wild-rakhsh-control-linux-$arch"
+    cmp "$RK_BIN" "$asset_dir/infowild-tunnel-linux-$arch"
+    cmp "$RK_CONTROL" "$asset_dir/infowild-tunnel-control-linux-$arch"
 fi
 
 printf 'Manager tests passed (isolated systemctl; no services installed).\n'

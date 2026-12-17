@@ -1,15 +1,15 @@
-# Rakhsh core
+# Infowild Tunnel
 
-Wild-Gost can manage a separate patched Rakhsh network core on Linux with systemd. The GOST and Rakhsh services have independent configurations and can run on the same host if their ports do not overlap.
+Wild-Gost can manage the independent Infowild Tunnel network core on Linux with systemd. The GOST and Infowild Tunnel services have independent configurations and can run on the same host if their ports do not overlap.
 
 ## 1. Install on both servers
 
 If you have the offline bundle, transfer it to each server and run:
 
 ```bash
-tar -xzf wild-gost-rakhsh-offline-linux-amd64.tar.gz
-cd wild-gost-rakhsh
-sudo bash gost.sh rakhsh
+tar -xzf infowild-tunnel-offline-linux-amd64.tar.gz
+cd infowild-tunnel
+sudo bash gost.sh tunnel
 ```
 
 Choose Create or Join. The local installer detects the included binaries and checksums automatically; accept the default installation method and directory. Use the ARM64 bundle on ARM64 servers.
@@ -19,10 +19,10 @@ Open the current Wild-Gost menu with `sudo wild gost` or run `sudo bash gost.sh`
 Choose **10 → 7**. The default install method downloads the checksummed Wild-Gost release binaries for x86-64 or ARM64 when a release containing the core is available. Before the first such release, choose **2 — Build patched core from source** with Git, a current Rust/Cargo toolchain and a C compiler on the build server. You can also build once and copy both binaries and their SHA-256 files to the other server.
 
 ```bash
-bash cores/rakhsh/build.sh /tmp/wild-rakhsh-build
+bash cores/infowild-tunnel/build.sh /tmp/infowild-tunnel-build
 ```
 
-Transfer the output directory to the other host, then select local installation (**3**) and enter its path. Source builds pin the reviewed Rakhsh and Shabdiz commits and apply the fixes in `cores/rakhsh/fixes.patch`.
+Transfer the output directory to the other host, then select local installation (**3**) and enter its path. Source builds pin the reviewed Rakhsh and Shabdiz commits and apply the fixes in `cores/infowild-tunnel/fixes.patch`.
 
 ## 2. Create on the listening server
 
@@ -35,7 +35,7 @@ Enter the public address, for example `203.0.113.10:7000`. Select a transport. W
 
 Select TCP forwarding, UDP forwarding or SOCKS5/HTTP proxy. For a forward, enter the user-facing port on the entry and the destination on the exit, for example `8443` and `127.0.0.1:443`. For a proxy choose a listen address. A non-loopback proxy receives generated credentials.
 
-The wizard generates both identities, uses four lanes, enables full encryption and TCP stream resumption, validates both configs and starts the local service. Copy the private `wild-rakhsh://` setup link.
+The wizard generates both identities, uses four lanes, enables full encryption and TCP stream resumption, validates both configs and starts the local service. Copy the private `infowild-tunnel://` setup link.
 
 ## 3. Join on the other server
 
@@ -47,9 +47,9 @@ Choose **10 → 4** on both machines and check that lanes are connected. The sam
 
 ## Advanced and removal
 
-For multiple forwards, rules, TUN, DNS and specialist/raw carriers, use the upstream Rakhsh TOML syntax and choose **10 → 6** to import a trusted configuration. Each instance uses `/etc/wild-gost/rakhsh/NAME.toml`, service `wild-rakhsh@NAME.service` and socket `/run/wild-rakhsh-NAME.sock`. Files are private and each instance has an independent status socket.
+For multiple forwards, rules, TUN, DNS and specialist/raw carriers, use the supported TOML configuration syntax and choose **10 → 6** to import a trusted configuration. Each instance uses `/etc/wild-gost/infowild-tunnel/NAME.toml`, service `infowild-tunnel@NAME.service` and socket `/run/infowild-tunnel-NAME.sock`. Files are private and each instance has an independent status socket.
 
-Use **10 → 8** to remove a tunnel. After removing all tunnels, **10 → 9** uninstalls the Rakhsh binaries and template. GOST has its own uninstall option. The optional Rakhsh Control binary is installed with the core and can be configured separately.
+Use **10 → 8** to remove a tunnel. After removing all tunnels, **10 → 9** uninstalls the Infowild Tunnel binaries and template. GOST has its own uninstall option. The optional Infowild Tunnel Control binary is installed with the core and can be configured separately.
 
-The upstream Rakhsh and Shabdiz sources and the Rakhsh patch are covered by their respective licenses. The Wild-Gost integration remains separate. See [core source and license](../../cores/rakhsh/README.md).
+The upstream Rakhsh and Shabdiz sources and the Rakhsh patch are covered by their respective licenses. The Wild-Gost integration remains separate. See [core source and license](../../cores/infowild-tunnel/README.md).
 

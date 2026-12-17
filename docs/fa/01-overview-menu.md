@@ -31,7 +31,7 @@ sudo wild gost
 | **7** | Logs | لاگ زنده، خطا، سطح Debug، بررسی صحت کانفیگ | وقتی وصل نمی‌شود و باید علت را ببینی |
 | **8** | Advanced | Bypass، Admission، Limiter، API، Metrics، JSON خام | تنظیمات پیشرفته و محدودیت‌ها |
 | **9** | Uninstall | فایل‌ها و سرویس GOST را پاک می‌کند | حذف GOST |
-| **10** | Rakhsh core | کور مستقل، ساخت و اتصال تونل با لینک | [تونل رخش](15-rakhsh-core.md) |
+| **10** | Infowild Tunnel | کور مستقل، ساخت و اتصال تونل با لینک | [تونل Infowild Tunnel](15-infowild-tunnel.md) |
 | **0** | Exit | خروج از منو | تمام شدن کار |
 
 ---

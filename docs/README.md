@@ -24,7 +24,7 @@ Beginner guides for Wild GOST. Start with **01**, then pick a tunnel from **03**
 | 12 | Decoy / TLS / Doctor | جزئیات Anti-Filter | [fa/12-antifilter-extras.md](fa/12-antifilter-extras.md) |
 | 13 | Advanced / Uninstall | نگهداری و پاکسازی | [fa/13-edit-advanced.md](fa/13-edit-advanced.md) |
 | 14 | انواع Proxy | SOCKS تا MASQUE | [fa/14-proxy-types.md](fa/14-proxy-types.md) |
-| 15 | کور Rakhsh | نصب مستقل و تونل مستقیم/معکوس با لینک | [fa/15-rakhsh-core.md](fa/15-rakhsh-core.md) |
+| 15 | کور Infowild Tunnel | نصب مستقل و تونل مستقیم/معکوس با لینک | [fa/15-infowild-tunnel.md](fa/15-infowild-tunnel.md) |
 
 ---
 
@@ -46,4 +46,4 @@ Beginner guides for Wild GOST. Start with **01**, then pick a tunnel from **03**
 | 12 | Decoy / TLS / Doctor | Anti-Filter extras | [en/12-antifilter-extras.md](en/12-antifilter-extras.md) |
 | 13 | Advanced / Uninstall | Maintenance and wipe | [en/13-edit-advanced.md](en/13-edit-advanced.md) |
 | 14 | Proxy types | SOCKS through MASQUE | [en/14-proxy-types.md](en/14-proxy-types.md) |
-| 15 | Rakhsh core | Independent core and direct/reverse setup links | [en/15-rakhsh-core.md](en/15-rakhsh-core.md) |
+| 15 | Infowild Tunnel | Independent core and direct/reverse setup links | [en/15-infowild-tunnel.md](en/15-infowild-tunnel.md) |

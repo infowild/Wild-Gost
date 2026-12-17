@@ -4344,13 +4344,13 @@ show_raw_config() {
     jq . "$CONFIG_FILE" 2>/dev/null || cat "$CONFIG_FILE"
 }
 
-# ---------- independently managed Rakhsh core ----------
+# ---------- independently managed Infowild Tunnel ----------
 
-wild_rakhsh_menu() (
+infowild_tunnel_menu() (
     local script_dir helper work file rc revision="" cached_revision=""
-    local installed_dir=/usr/local/lib/wild-gost/rakhsh
+    local installed_dir=/usr/local/lib/wild-gost/infowild-tunnel
     script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || return 1
-    helper="$script_dir/cores/rakhsh/manage.sh"
+    helper="$script_dir/cores/infowild-tunnel/manage.sh"
     if [ -f "$0" ]; then
         revision=$(sha256sum "$0" 2>/dev/null) || revision=""
         revision=${revision%% *}
@@ -4368,8 +4368,8 @@ wild_rakhsh_menu() (
             work=$(mktemp -d) || return 1
             trap 'rm -rf -- "$work"' EXIT
             local complete=1
-            for file in manage.sh build.sh fixes.patch; do
-                if ! fetch_url "https://raw.githubusercontent.com/infowild/Wild-Gost/master/cores/rakhsh/$file" "$work/$file"; then
+            for file in manage.sh build.sh fixes.patch brand.py; do
+                if ! fetch_url "https://raw.githubusercontent.com/infowild/Wild-Gost/master/cores/infowild-tunnel/$file" "$work/$file"; then
                     complete=0
                     break
                 fi
@@ -4377,20 +4377,20 @@ wild_rakhsh_menu() (
             [ "$complete" -ne 1 ] || helper="$work/manage.sh"
         fi
         if [ ! -r "$helper" ] && [ -r "$installed_dir/manage.sh" ]; then
-            echo "Using the saved Rakhsh manager; refresh was unavailable." >&2
+            echo "Using the saved Infowild Tunnel manager; refresh was unavailable." >&2
             helper="$installed_dir/manage.sh"
         fi
         if [ ! -r "$helper" ]; then
-            echo "Could not obtain the Rakhsh manager. Use the offline bundle or check GitHub access." >&2
+            echo "Could not obtain the Infowild Tunnel manager. Use the offline bundle or check GitHub access." >&2
             return 1
         fi
     fi
     rc=0
     bash "$helper" "$@" || rc=$?
-    if [ -x /usr/local/bin/wild-rakhsh ]; then
+    if [ -x /usr/local/bin/infowild-tunnel ]; then
         if [ "$(dirname -- "$helper")" != "$installed_dir" ]; then
             install -d -m 755 "$installed_dir" || return 1
-            for file in manage.sh build.sh fixes.patch; do
+            for file in manage.sh build.sh fixes.patch brand.py; do
                 install -m 644 "$(dirname -- "$helper")/$file" "$installed_dir/$file" || return 1
             done
             printf '%s\n' "$revision" > "$installed_dir/menu.sha256" || return 1
@@ -4432,7 +4432,7 @@ main_menu() {
         echo -e "7) Logs"
         echo -e "8) Advanced"
         echo -e "9) Uninstall"
-        echo -e "${CYAN}10) Rakhsh core${NC} — create / join tunnel"
+        echo -e "${CYAN}10) Infowild Tunnel${NC} — create / join tunnel"
         echo -e "0) Exit"
         echo -e "---------------------------------------------"
         read -p "Choice: " choice
@@ -4446,7 +4446,7 @@ main_menu() {
             7) logs_menu ;;
             8) manage_policies_menu ;;
             9) uninstall_gost ;;
-            10) wild_rakhsh_menu ;;
+            10) infowild_tunnel_menu ;;
             0|q|Q) echo -e "${GREEN}Bye.${NC}"; exit 0 ;;
             *) echo -e "${RED}Invalid choice.${NC}" ;;
         esac
@@ -4456,9 +4456,9 @@ main_menu() {
     done
 }
 
-if [ "${1:-}" = rakhsh ]; then
+if [ "${1:-}" = tunnel ] || [ "${1:-}" = infowild-tunnel ]; then
     shift
-    wild_rakhsh_menu "$@"
+    infowild_tunnel_menu "$@"
     exit $?
 fi
 

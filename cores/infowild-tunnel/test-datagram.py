@@ -87,7 +87,7 @@ def check(binary, carrier):
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        raise SystemExit("Usage: test-datagram.py /path/to/wild-rakhsh")
+        raise SystemExit("Usage: test-datagram.py /path/to/infowild-tunnel")
     for carrier in ("shabdiz-udp", "shabdiz-tcp"):
         check(str(Path(sys.argv[1]).resolve()), carrier)
 

@@ -1,7 +1,7 @@
 # Wild GOST
 
 <p align="center">
-  <strong>Management panel for <a href="https://github.com/go-gost/gost">GOST v3</a> and <a href="cores/rakhsh/README.md">Rakhsh</a></strong><br>
+  <strong>Management panel for <a href="https://github.com/go-gost/gost">GOST v3</a> and <a href="cores/infowild-tunnel/README.md">Infowild Tunnel</a></strong><br>
   Install · Tunnel · Proxy · TLS · Logs · Uninstall
 </p>
 
@@ -21,7 +21,7 @@
 
 ## فارسی
 
-پنل تعاملی لینوکس برای GOST v3 و کور مستقل Rakhsh. کانفیگ GOST در `/etc/gost/config.json` است.
+پنل تعاملی لینوکس برای GOST v3 و کور مستقل Infowild Tunnel. کانفیگ GOST در `/etc/gost/config.json` است.
 
 ### نصب سریع
 
@@ -39,9 +39,9 @@ sudo wild gost
 | دسترسی | root |
 | ابزار | `curl` یا `wget` · `jq` · `systemctl` |
 
-### کور رخش (Rakhsh)
+### Infowild Tunnel
 
-از گزینهٔ ۱۰ منوی اصلی، یک تونل مستقیم یا معکوس بساز و با لینک خصوصی در سرور دوم Join کن. [راهنمای نصب و تونل رخش](docs/fa/15-rakhsh-core.md)
+از گزینهٔ ۱۰ منوی اصلی، یک تونل مستقیم یا معکوس بساز و با لینک خصوصی در سرور دوم Join کن. [راهنمای نصب و تونل Infowild Tunnel](docs/fa/15-infowild-tunnel.md)
 
 ### معماری‌ها
 
@@ -141,7 +141,7 @@ Device (NAT) ══reverse dial══► Public server ──► Target
 | **7** | Logs | لاگ زنده · خطا · validate |
 | **8** | Advanced | Bypass · Admission · Limiter · API · Metrics · Raw JSON |
 | **9** | Uninstall | پاکسازی باینری، کانفیگ، decoy، nginx، هوک‌ها |
-| **10** | Rakhsh core | نصب مستقل، Create/Join و مدیریت تونل رخش |
+| **10** | Infowild Tunnel | نصب مستقل، Create/Join و مدیریت تونل Infowild Tunnel |
 | **0** | Exit | خروج |
 
 #### Add → جزئیات
@@ -200,7 +200,7 @@ Device (NAT) ══reverse dial══► Public server ──► Target
 | `/usr/local/bin/gost` | باینری |
 | `/usr/local/bin/wild` | ورود به منو |
 | `/etc/gost/config.json` | کانفیگ GOST |
-| `/etc/wild-gost/rakhsh/NAME.toml` | کانفیگ هر تونل رخش |
+| `/etc/wild-gost/infowild-tunnel/NAME.toml` | کانفیگ هر تونل Infowild Tunnel |
 | `/etc/gost/wild-antifilter.json` | state Anti-Filter |
 | `/var/www/wild-gost-decoy` | decoy |
 | `/etc/nginx/.../wild-gost-*.conf` | ACME / decoy |
@@ -213,7 +213,7 @@ Device (NAT) ══reverse dial══► Public server ──► Target
 | [04 Anti-Filter](docs/fa/04-antifilter.md) | [05 MWSS](docs/fa/05-remote-forward.md) | [06 MASQUE](docs/fa/06-masque.md) |
 | [07 Proxy / Reverse](docs/fa/07-proxy-local-reverse.md) | [08 Edit / Logs](docs/fa/08-edit-logs.md) | [09 Multi-entry](docs/fa/09-multi-entry.md) |
 | [10 DNS / TUN](docs/fa/10-dns-tun-file-redirect.md) | [11 Transport](docs/fa/11-transports.md) | [12 Decoy / TLS](docs/fa/12-antifilter-extras.md) |
-| [13 Advanced](docs/fa/13-edit-advanced.md) | [14 انواع Proxy](docs/fa/14-proxy-types.md) | [15 Rakhsh](docs/fa/15-rakhsh-core.md) |
+| [13 Advanced](docs/fa/13-edit-advanced.md) | [14 انواع Proxy](docs/fa/14-proxy-types.md) | [15 Infowild Tunnel](docs/fa/15-infowild-tunnel.md) |
 
 هستهٔ پروتکل‌ها: [gost.run](https://gost.run)
 
@@ -221,7 +221,7 @@ Device (NAT) ══reverse dial══► Public server ──► Target
 
 ## English
 
-Interactive Linux panel for GOST v3 and the independent Rakhsh core. The GOST config lives in `/etc/gost/config.json`.
+Interactive Linux panel for GOST v3 and the independent Infowild Tunnel. The GOST config lives in `/etc/gost/config.json`.
 
 ### Quick install
 
@@ -239,9 +239,9 @@ sudo wild gost
 | Access | root |
 | Tools | `curl` or `wget` · `jq` · `systemctl` |
 
-### Rakhsh core
+### Infowild Tunnel
 
-Open main menu option 10 to create a direct or reverse tunnel and join the second server using a private setup link. [Rakhsh installation and tunnel guide](docs/en/15-rakhsh-core.md)
+Open main menu option 10 to create a direct or reverse tunnel and join the second server using a private setup link. [Infowild Tunnel installation and tunnel guide](docs/en/15-infowild-tunnel.md)
 
 ### Architectures
 
@@ -341,7 +341,7 @@ Menu: `2 → 8` · Docs: [10](docs/en/10-dns-tun-file-redirect.md)
 | **7** | Logs | Live · errors · validate |
 | **8** | Advanced | Bypass · Admission · Limiter · API · Metrics · Raw JSON |
 | **9** | Uninstall | Wipe binary, config, decoy, nginx, hooks |
-| **10** | Rakhsh core | Independent install, Create/Join and tunnel management |
+| **10** | Infowild Tunnel | Independent install, Create/Join and tunnel management |
 | **0** | Exit | Quit |
 
 #### Add → detail
@@ -400,7 +400,7 @@ Both ends share the same transport · WS/WSS/MWSS share the same path.
 | `/usr/local/bin/gost` | Binary |
 | `/usr/local/bin/wild` | Menu entry |
 | `/etc/gost/config.json` | GOST config |
-| `/etc/wild-gost/rakhsh/NAME.toml` | Rakhsh tunnel config |
+| `/etc/wild-gost/infowild-tunnel/NAME.toml` | Infowild Tunnel configuration |
 | `/etc/gost/wild-antifilter.json` | Anti-Filter state |
 | `/var/www/wild-gost-decoy` | Decoy |
 | `/etc/nginx/.../wild-gost-*.conf` | ACME / decoy |
@@ -413,7 +413,7 @@ Both ends share the same transport · WS/WSS/MWSS share the same path.
 | [04 Anti-Filter](docs/en/04-antifilter.md) | [05 MWSS](docs/en/05-remote-forward.md) | [06 MASQUE](docs/en/06-masque.md) |
 | [07 Proxy / Reverse](docs/en/07-proxy-local-reverse.md) | [08 Edit / Logs](docs/en/08-edit-logs.md) | [09 Multi-entry](docs/en/09-multi-entry.md) |
 | [10 DNS / TUN](docs/en/10-dns-tun-file-redirect.md) | [11 Transports](docs/en/11-transports.md) | [12 Decoy / TLS](docs/en/12-antifilter-extras.md) |
-| [13 Advanced](docs/en/13-edit-advanced.md) | [14 Proxy types](docs/en/14-proxy-types.md) | [15 Rakhsh](docs/en/15-rakhsh-core.md) |
+| [13 Advanced](docs/en/13-edit-advanced.md) | [14 Proxy types](docs/en/14-proxy-types.md) | [15 Infowild Tunnel](docs/en/15-infowild-tunnel.md) |
 
 Protocol reference: [gost.run](https://gost.run)
 

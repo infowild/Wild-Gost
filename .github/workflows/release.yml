@@ -39,7 +39,7 @@ jobs:
           # distribution:
           # GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
 
-  rakhsh-core:
+  infowild-tunnel:
     needs: goreleaser
     runs-on: ubuntu-latest
     strategy:
@@ -59,12 +59,12 @@ jobs:
           tool: cargo-zigbuild@0.24.0
       - name: Build patched core
         env:
-          WILD_RAKHSH_TARGET: ${{ matrix.target }}
-        run: bash cores/rakhsh/build.sh rakhsh-dist
+          INFOWILD_TUNNEL_TARGET: ${{ matrix.target }}
+        run: bash cores/infowild-tunnel/build.sh infowild-tunnel-dist
       - name: Check static binaries
         run: |
           set -e
-          for binary in rakhsh-dist/wild-rakhsh-linux-* rakhsh-dist/wild-rakhsh-control-linux-*; do
+          for binary in infowild-tunnel-dist/infowild-tunnel-linux-* infowild-tunnel-dist/infowild-tunnel-control-linux-*; do
             case "$binary" in *.sha256) continue ;; esac
             file "$binary"
             if file "$binary" | grep -q 'dynamically linked'; then
@@ -81,8 +81,8 @@ jobs:
             aarch64*) arch=arm64 ;;
             *) exit 1 ;;
           esac
-          bash cores/rakhsh/package.sh rakhsh-dist "$arch" "rakhsh-dist/wild-gost-rakhsh-offline-linux-$arch.tar.gz"
+          bash cores/infowild-tunnel/package.sh infowild-tunnel-dist "$arch" "infowild-tunnel-dist/infowild-tunnel-offline-linux-$arch.tar.gz"
       - name: Publish core and matching source
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" rakhsh-dist/* --clobber
+        run: gh release upload "$GITHUB_REF_NAME" infowild-tunnel-dist/* --clobber

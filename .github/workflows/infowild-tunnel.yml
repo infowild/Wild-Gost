@@ -1,0 +1,38 @@
+name: Infowild Tunnel
+
+on:
+  push:
+    paths:
+      - 'cores/infowild-tunnel/**'
+      - 'gost.sh'
+      - '.github/workflows/infowild-tunnel.yml'
+  pull_request:
+    paths:
+      - 'cores/infowild-tunnel/**'
+      - 'gost.sh'
+      - '.github/workflows/infowild-tunnel.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Shell syntax and lint
+        run: |
+          bash -n gost.sh
+          bash -n cores/infowild-tunnel/manage.sh
+          bash -n cores/infowild-tunnel/build.sh
+          shellcheck --severity=warning cores/infowild-tunnel/manage.sh cores/infowild-tunnel/build.sh cores/infowild-tunnel/package.sh cores/infowild-tunnel/test-manager.sh
+      - name: Build and integration tests
+        run: bash cores/infowild-tunnel/build.sh infowild-tunnel-dist --test
+      - name: Manager tests
+        run: bash cores/infowild-tunnel/test-manager.sh "$PWD/infowild-tunnel-dist/infowild-tunnel-linux-amd64"
+      - name: Panel authentication tests
+        run: python3 cores/infowild-tunnel/test-control.py "$PWD/infowild-tunnel-dist/infowild-tunnel-control-linux-amd64"
+      - name: Shabdiz datagram tests
+        run: python3 cores/infowild-tunnel/test-datagram.py "$PWD/infowild-tunnel-dist/infowild-tunnel-linux-amd64"

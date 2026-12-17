@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Wild-Gost's independent, patched Rakhsh core.
+# Infowild Tunnel manager for Wild-Gost.
 
-RK_BIN=/usr/local/bin/wild-rakhsh
-RK_CONTROL=/usr/local/bin/wild-rakhsh-control
-RK_CONFIG_DIR=/etc/wild-gost/rakhsh
-RK_UNIT_FILE=/etc/systemd/system/wild-rakhsh@.service
+RK_BIN=/usr/local/bin/infowild-tunnel
+RK_CONTROL=/usr/local/bin/infowild-tunnel-control
+RK_CONFIG_DIR=/etc/wild-gost/infowild-tunnel
+RK_UNIT_FILE=/etc/systemd/system/infowild-tunnel@.service
 RK_RELEASE=https://github.com/infowild/Wild-Gost/releases/latest/download
 RK_SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
@@ -36,7 +36,7 @@ rk_role() {
     awk -F'"' '/^role[[:space:]]*=/ {print $2; exit}' "$1"
 }
 
-rk_unit() { printf 'wild-rakhsh@%s.service\n' "$1"; }
+rk_unit() { printf 'infowild-tunnel@%s.service\n' "$1"; }
 
 rk_setup_dir() {
     install -d -m 0700 "$RK_CONFIG_DIR"
@@ -47,7 +47,7 @@ rk_install_unit() {
     staged=$(mktemp "${RK_UNIT_FILE}.XXXXXX") || return 1
     cat > "$staged" <<EOF
 [Unit]
-Description=Wild-Gost Rakhsh tunnel (%i)
+Description=Infowild Tunnel (%i)
 After=network-online.target
 Wants=network-online.target
 
@@ -91,8 +91,8 @@ rk_install_binaries() (
     local work=$1 arch bin control cfg unit old_bin old_control installed_bin installed_control
     local -a active=()
     arch=$(rk_arch)
-    bin=$work/wild-rakhsh-linux-$arch
-    control=$work/wild-rakhsh-control-linux-$arch
+    bin=$work/infowild-tunnel-linux-$arch
+    control=$work/infowild-tunnel-control-linux-$arch
     rk_verify_asset "$bin" || exit 1
     rk_verify_asset "$control" || exit 1
 
@@ -143,16 +143,16 @@ rk_install_binaries() (
             exit 1
         fi
     fi
-    printf 'Wild-Gost Rakhsh core installed (%s).\n' "$arch"
+    printf 'Infowild Tunnel installed (%s).\n' "$arch"
 )
 
 rk_install_core() (
     umask 077
     local choice folder arch asset file
-    local default_method=1 default_directory=/tmp/wild-rakhsh-build
-    local bundled_dir="$RK_SCRIPT_DIR/../../rakhsh-bin"
+    local default_method=1 default_directory=/tmp/infowild-tunnel-build
+    local bundled_dir="$RK_SCRIPT_DIR/../../tunnel-bin"
     arch=$(rk_arch)
-    if [[ -s "$bundled_dir/wild-rakhsh-linux-$arch" && -s "$bundled_dir/wild-rakhsh-control-linux-$arch" ]]; then
+    if [[ -s "$bundled_dir/infowild-tunnel-linux-$arch" && -s "$bundled_dir/infowild-tunnel-control-linux-$arch" ]]; then
         default_directory=$(cd -- "$bundled_dir" && pwd) || return 1
         default_method=3
         echo "Local core bundle detected."
@@ -168,7 +168,7 @@ rk_install_core() (
         1)
             arch=$(rk_arch)
             case $arch in amd64|arm64) ;; *) rk_error "No prebuilt asset for $arch. Choose source build."; return 1;; esac
-            for asset in "wild-rakhsh-linux-$arch" "wild-rakhsh-control-linux-$arch"; do
+            for asset in "infowild-tunnel-linux-$arch" "infowild-tunnel-control-linux-$arch"; do
                 for file in "$asset" "$asset.sha256"; do
                     curl -fL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
                         "$RK_RELEASE/$file" -o "$folder/$file" || {
@@ -192,7 +192,7 @@ rk_install_core() (
 
 rk_require_core() {
     [[ -x $RK_BIN ]] && return 0
-    echo "Install the patched Rakhsh core first."
+    echo "Install the patched Infowild Tunnel first."
     rk_install_core && [[ -x $RK_BIN ]]
 }
 
@@ -202,7 +202,7 @@ rk_prepare_config() {
     local name=$1 source=$2 output=$3
     rk_name_valid "$name" || return 1
     {
-        printf 'control_socket = "/run/wild-rakhsh-%s.sock"\n' "$name"
+        printf 'control_socket = "/run/infowild-tunnel-%s.sock"\n' "$name"
         awk '/^[[:space:]]*\[/ {in_table=1} !in_table && /^[[:space:]]*control_socket[[:space:]]*=/ {next} {print}' "$source"
     } > "$output" || return 1
     chmod 0600 "$output" || return 1
@@ -332,8 +332,8 @@ rk_create_tunnel() (
     else
         link=$(base64 -w0 < "$work/entry.toml") || return 1
     fi
-    printf '\nOn the second server open Wild-Gost > Rakhsh core > Join tunnel.\n'
-    printf 'Paste this private setup link (it contains the peer key and configuration):\n\nwild-rakhsh://%s\n\n' "$link"
+    printf '\nOn the second server open Wild-Gost > Infowild Tunnel > Join tunnel.\n'
+    printf 'Paste this private setup link (it contains the peer key and configuration):\n\ninfowild-tunnel://%s\n\n' "$link"
     printf 'Allow the selected tunnel protocol(s) on port %s of this server and the user-facing port on the entry.\n' "$port"
 )
 
@@ -347,6 +347,7 @@ rk_join_tunnel() (
     echo
     [[ $link != 0 ]] || return 0
     case $link in
+        infowild-tunnel://*) link=${link#infowild-tunnel://} ;;
         wild-rakhsh://*) link=${link#wild-rakhsh://} ;;
         rakhsh://*) link=${link#rakhsh://} ;;
         *) rk_error "Invalid setup link"; return 1 ;;
@@ -369,7 +370,7 @@ rk_import_config() {
     local name file
     rk_pick_name || return 0
     name=$REPLY
-    rk_prompt "Path to trusted Rakhsh TOML file" "" || return 0
+    rk_prompt "Path to trusted tunnel TOML file" "" || return 0
     file=$REPLY
     [[ -f $file ]] || { rk_error "File not found"; return 1; }
     rk_activate_config "$name" "$file"
@@ -420,7 +421,7 @@ rk_uninstall_core() (
             return 1
         fi
     done
-    rk_prompt "Uninstall patched Rakhsh binaries and template service? Type yes" no || return 0
+    rk_prompt "Uninstall Infowild Tunnel binaries and template service? Type yes" no || return 0
     [[ $REPLY == yes ]] || return 0
     rm -f -- "$RK_BIN" "$RK_CONTROL" "$RK_UNIT_FILE" || return 1
     systemctl daemon-reload
@@ -429,8 +430,8 @@ rk_uninstall_core() (
 rk_menu() {
     local choice name unit
     while true; do
-        printf '\n--- Wild-Gost Rakhsh core ---\n'
-        if [[ -x $RK_BIN ]]; then "$RK_BIN" --version; else echo "Core not installed"; fi
+        printf '\n--- Infowild Tunnel ---\n'
+        if [[ -x $RK_BIN ]]; then "$RK_BIN" --version; else echo "Infowild Tunnel not installed"; fi
         echo "1) Create tunnel"
         echo "2) Join tunnel (paste setup link)"
         echo "3) List tunnels"

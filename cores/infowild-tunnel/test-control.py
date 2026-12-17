@@ -32,7 +32,7 @@ def request(url, body=None, token=None):
 
 
 def main(binary):
-    with tempfile.TemporaryDirectory(prefix="wild-rakhsh-panel-") as directory:
+    with tempfile.TemporaryDirectory(prefix="infowild-tunnel-panel-") as directory:
         folder = Path(directory)
         with socket.socket() as ephemeral:
             ephemeral.bind(("127.0.0.1", 0))
@@ -63,6 +63,8 @@ def main(binary):
             for _ in range(30):
                 try:
                     assert request(url + "/api/status")[0] == 401
+                    code, page = request(url + "/")
+                    assert code == 200 and b"<title>Infowild Tunnel Control Center</title>" in page
                     break
                 except OSError:
                     if process.poll() is not None:
@@ -94,6 +96,6 @@ def main(binary):
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        raise SystemExit("Usage: test-control.py /path/to/wild-rakhsh-control")
+        raise SystemExit("Usage: test-control.py /path/to/infowild-tunnel-control")
     main(str(Path(sys.argv[1]).resolve()))
 
