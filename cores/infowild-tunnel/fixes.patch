@@ -472,3 +472,147 @@
  bin_ = sys.argv[1]
  TOK = "y5vi1yDXCE3pHH+QxG2rYLIm+GymyTQNHsZvQgTY+d0="
  E_SEC = "XYy/JIqEm5D7gIaPT7TKhfFLQRbzOQVai2Uob5XBI9Q="; E_PEER = "gB9DNAluC10n35eTNAmiViQ7TpgF6GGGLflaevE/dHM="
+@@ -113,11 +114,19 @@
+         self.pairs.discard(pair)
+ 
+     def sever(self):
++        done = threading.Event()
++
+         def go():
+-            for a, b in list(self.pairs):
+-                a.transport.abort()
+-                b.transport.abort()
++            try:
++                for a, b in list(self.pairs):
++                    a.transport.abort()
++                    b.transport.abort()
++            finally:
++                done.set()
++
+         self.loop.call_soon_threadsafe(go)
++        if not done.wait(5):
++            raise RuntimeError("the lane cutter did not complete")
+ 
+ 
+ helper = Loop()
+@@ -165,7 +174,7 @@
+     return False
+ 
+ 
+-async def one_stream(i, progress, mb=MB, pace=PACE):
++async def one_stream(i, progress, mb=MB, pace=PACE, checkpoints=(), released=()):
+     """mb megabytes of random data out, the echo back, half-close at the end. Returns True if every byte came back intact."""
+     sent, got = hashlib.sha256(), hashlib.sha256()
+     total = mb << 20
+@@ -176,6 +185,7 @@
+ 
+         async def send():
+             n = 0
++            checkpoint = 0
+             while n < total:
+                 piece = os.urandom(min(65536, total - n))
+                 sent.update(piece)
+@@ -183,6 +193,11 @@
+                 await w.drain()
+                 n += len(piece)
+                 progress[i][0] = n
++                # Pause each sender at its checkpoint until the coordinator
++                # has cut the underlying lanes. Timing is independent of CPU.
++                if checkpoint < len(checkpoints) and n >= total * checkpoints[checkpoint]:
++                    await released[checkpoint].wait()
++                    checkpoint += 1
+                 await asyncio.sleep(pace)
+             w.write_eof()
+ 
+@@ -205,18 +220,43 @@
+ 
+ 
+ async def transfer(cuts, streams=STREAMS, mb=MB, pace=PACE):
+-    """All streams at once; the lane connections are severed at the given times (seconds after the start)."""
++    """Sever all lanes at fractions of bytes sent, after echo progress between each cut."""
+     progress = {}
+-    tasks = [asyncio.create_task(one_stream(i, progress, mb, pace)) for i in range(streams)]
++    released = [asyncio.Event() for _ in cuts]
++    tasks = [
++        asyncio.create_task(one_stream(i, progress, mb, pace, cuts, released))
++        for i in range(streams)
++    ]
+     seen = []
+-    t0 = time.time()
+-    for at in cuts:
+-        await asyncio.sleep(max(0, at - (time.time() - t0)))
+-        seen.append(sum(p[0] for p in progress.values()) / (streams * (mb << 20)))
+-        cutter.sever()
+-    res = await asyncio.gather(*tasks)
++    loop = asyncio.get_running_loop()
++    t0 = loop.time()
++    total = mb << 20
++    last_received = dict.fromkeys(range(streams), 0)
++    try:
++        for index, at in enumerate(cuts):
++            deadline = loop.time() + 45
++            while not (
++                len(progress) == streams
++                and all(
++                    p[0] >= at * total and p[1] > last_received[i]
++                    for i, p in progress.items()
++                )
++            ):
++                if any(task.done() for task in tasks) or loop.time() >= deadline:
++                    raise RuntimeError(f"streams did not reach the {at:.0%} cut checkpoint")
++                await asyncio.sleep(0.005)
++            seen.append(sum(p[0] for p in progress.values()) / (streams * total))
++            last_received = {i: p[1] for i, p in progress.items()}
++            cutter.sever()
++            released[index].set()
++        res = await asyncio.gather(*tasks)
++    finally:
++        for task in tasks:
++            if not task.done():
++                task.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
+     stall = max((p[2] for p in progress.values()), default=0)
+-    return res, seen, time.time() - t0, stall
++    return res, seen, loop.time() - t0, stall
+ 
+ 
+ def log_lines(path, pattern):
+@@ -228,7 +268,7 @@
+     print("A: resume = true, both ends; the lanes are cut twice during the transfer")
+     procs, elog, xlog = start(True)
+     say("A0 the tunnel comes up", lane_ready())
+-    res, seen, secs, stall = asyncio.run(transfer([0.8, 2.2]))
++    res, seen, secs, stall = asyncio.run(transfer([0.30, 0.70]))
+     print(f"   cut at {', '.join(f'{s:.0%}' for s in seen)} of the data sent; {sum(res)}/{len(res)} streams intact; {secs:.1f}s")
+     say("A1 the cuts landed in the middle of the transfer", all(0.03 < s < 0.9 for s in seen), f"({', '.join(f'{s:.0%}' for s in seen)})")
+     say("A2 every stream finished with every byte intact", all(res), f"({sum(res)}/{len(res)})")
+@@ -239,16 +279,18 @@
+     print("D: one unpaced 64 MB stream, four cuts in quick succession")
+     procs, elog, xlog = start(True)
+     say("D0 the tunnel comes up", lane_ready())
+-    res, seen, secs, stall = asyncio.run(transfer([0.5, 1.3, 2.1, 2.9], streams=1, mb=64, pace=0))
++    res, seen, secs, stall = asyncio.run(transfer([0.15, 0.35, 0.55, 0.75], streams=1, mb=64, pace=0))
+     print(f"   cut at {', '.join(f'{s:.0%}' for s in seen)} of the data sent; {sum(res)}/{len(res)} streams intact; {secs:.1f}s")
+     say("D1 the stream finished with every byte intact", all(res), f"(64 MB, {secs:.1f}s)")
++    say("D2 all four cuts landed during the transfer", len(seen) == 4 and all(0.03 < s < 0.9 for s in seen),
++        f"({', '.join(f'{s:.0%}' for s in seen)})")
+     stop(procs)
+ 
+     print("E: lanes that have been up for 16 s are cut once")
+     procs, elog, xlog = start(True)
+     say("E0 the tunnel comes up", lane_ready())
+     time.sleep(16)                                          # a lane that lived this long is proven healthy: re-dialed at once
+-    res, seen, secs, stall = asyncio.run(transfer([0.5], streams=4, mb=6))
++    res, seen, secs, stall = asyncio.run(transfer([0.30], streams=4, mb=6))
+     say("E1 every stream finished with every byte intact", all(res), f"({sum(res)}/{len(res)})")
+     say("E2 the longest stall was well under two seconds", stall < 2.0, f"({stall:.2f}s)")
+     stop(procs)
+@@ -275,7 +317,7 @@
+     print("B: the same without resume (control)")
+     procs, elog, xlog = start(False)
+     say("B0 the tunnel comes up", lane_ready())
+-    res, seen, secs, stall = asyncio.run(transfer([0.8]))
++    res, seen, secs, stall = asyncio.run(transfer([0.30]))
+     say("B1 without resume the cut breaks the streams", not any(res), f"({sum(res)}/{len(res)} survived; they must not)")
+     stop(procs)
+ 
