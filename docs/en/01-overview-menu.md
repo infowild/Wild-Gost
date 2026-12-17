@@ -16,7 +16,7 @@ It also manages the `gost` systemd service.
 
 ---
 
-## Main menu (0–9)
+## Main menu (0–10)
 
 | # | Name | Meaning | When to use |
 |:---:|:---|:---|:---|
@@ -28,7 +28,8 @@ It also manages the `gost` systemd service.
 | **6** | Service | Start / Stop / Restart / Status | Control the `gost` engine |
 | **7** | Logs | Live logs, errors, Debug, config validate | When connections fail |
 | **8** | Advanced | Bypass, Admission, Limiter, API, Metrics, raw JSON | Limits and advanced ops |
-| **9** | Uninstall | Removes almost everything Wild GOST related | Full wipe |
+| **9** | Uninstall | Removes GOST services and files | GOST removal |
+| **10** | Rakhsh core | Independent core with Create/Join setup links | [Rakhsh tunnels](15-rakhsh-core.md) |
 | **0** | Exit | Leave the menu | Done |
 
 ---

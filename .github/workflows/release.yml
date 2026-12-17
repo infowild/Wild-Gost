@@ -38,3 +38,51 @@ jobs:
           # Your GoReleaser Pro key, if you are using the 'goreleaser-pro'
           # distribution:
           # GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+
+  rakhsh-core:
+    needs: goreleaser
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.0
+      - name: Build patched core
+        env:
+          WILD_RAKHSH_TARGET: ${{ matrix.target }}
+        run: bash cores/rakhsh/build.sh rakhsh-dist
+      - name: Check static binaries
+        run: |
+          set -e
+          for binary in rakhsh-dist/wild-rakhsh-linux-* rakhsh-dist/wild-rakhsh-control-linux-*; do
+            case "$binary" in *.sha256) continue ;; esac
+            file "$binary"
+            if file "$binary" | grep -q 'dynamically linked'; then
+              echo "Expected a static binary: $binary" >&2
+              exit 1
+            fi
+          done
+      - name: Make offline bundle
+        env:
+          CORE_TARGET: ${{ matrix.target }}
+        run: |
+          case "$CORE_TARGET" in
+            x86_64*) arch=amd64 ;;
+            aarch64*) arch=arm64 ;;
+            *) exit 1 ;;
+          esac
+          bash cores/rakhsh/package.sh rakhsh-dist "$arch" "rakhsh-dist/wild-gost-rakhsh-offline-linux-$arch.tar.gz"
+      - name: Publish core and matching source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" rakhsh-dist/* --clobber

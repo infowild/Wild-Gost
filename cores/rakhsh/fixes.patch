@@ -1,0 +1,474 @@
+--- a/CONTROL.md
++++ b/CONTROL.md
+@@ -55,7 +55,7 @@
+ ```toml
+ listen = "0.0.0.0:8443"
+ username = "rkaazaqpy4"             # panel login (init generates one)
+-password = "a-strong-password"      # empty = no auth (only behind a trusted network)
++password = "a-strong-password"      # empty = loopback only
+ # tls_cert = "/etc/rakhsh/panel.crt" # your own PEM cert + key; omit for a self-signed pair
+ # tls_key  = "/etc/rakhsh/panel.key"
+ refresh = 2                          # seconds between fleet refreshes
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2735,6 +2735,7 @@
+  "clap",
+  "futures-util",
+  "rcgen",
++ "ring",
+  "rustls",
+  "serde",
+  "serde_json",
+--- a/control/Cargo.toml
++++ b/control/Cargo.toml
+@@ -23,6 +23,7 @@
+ clap = { version = "=4.6.7", features = ["derive"] }
+ toml = "=1.1.8"
+ rcgen = "=0.14.10"
++ring = "=0.17.14"
+ futures-util = "=0.3.34"
+ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+ teloxide = { version = "=0.17.0", default-features = false, features = ["macros", "ctrlc_handler", "rustls"] }
+--- a/control/control.sample.toml
++++ b/control/control.sample.toml
+@@ -1,7 +1,7 @@
+ # rakhsh Control Center
+ listen = "0.0.0.0:8443"
+ username = "admin"              # panel login
+-password = "change-me"          # panel password (empty = no auth; only behind a trusted network)
++password = "change-me"          # panel password (empty = loopback only)
+ # tls_cert = "/etc/rakhsh/panel.crt"   # your own PEM cert + key; omit for a self-signed pair
+ # tls_key  = "/etc/rakhsh/panel.key"
+ refresh = 2                      # seconds between fleet refreshes
+--- a/control/src/main.rs
++++ b/control/src/main.rs
+@@ -1,10 +1,10 @@
+-use std::collections::HashSet;
+-use std::net::SocketAddr;
++use std::collections::HashMap;
++use std::net::{IpAddr, SocketAddr};
+ use std::sync::{Arc, Mutex, RwLock};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use anyhow::{Context, Result};
+-use axum::extract::Query;
++use axum::extract::{ConnectInfo, Query};
+ use axum::extract::State;
+ use axum::http::{header, HeaderMap, StatusCode};
+ use axum::response::{Html, IntoResponse};
+@@ -130,7 +130,8 @@
+ 
+ struct AppState {
+     cfg: Config,
+-    tokens: Mutex<HashSet<String>>,
++    tokens: Mutex<HashMap<String, Instant>>,
++    login_attempts: Mutex<HashMap<IpAddr, (Instant, u8)>>,
+     latest: RwLock<Vec<Value>>,
+ }
+ type Shared = Arc<AppState>;
+@@ -161,26 +162,27 @@
+     if cfg.node.is_empty() {
+         warn!("no [[node]] in {path}: the panel will be empty");
+     }
+-    if cfg.password.is_empty() {
+-        warn!(
+-            "no password set: the panel is open to anyone who can reach {}",
+-            cfg.listen
+-        );
+-    }
+-    rustls::crypto::ring::default_provider()
+-        .install_default()
+-        .ok();
+-
+-    let tls = load_tls(&cfg).await?;
+     let addr: SocketAddr = cfg
+         .listen
+         .parse()
+         .with_context(|| format!("listen address {:?}", cfg.listen))?;
++    if cfg.password.is_empty() && !addr.ip().is_loopback() {
++        anyhow::bail!("a panel bound to a non-loopback address needs a password");
++    }
++    if cfg.password.is_empty() {
++        warn!("no password set: the panel is open on the loopback interface");
++    }
++    rustls::crypto::ring::default_provider()
++        .install_default()
++        .ok();
++
++    let tls = load_tls(&cfg).await?;
+     let refresh = cfg.refresh.unwrap_or(2).max(1);
+ 
+     let state: Shared = Arc::new(AppState {
+         cfg,
+-        tokens: Mutex::new(HashSet::new()),
++        tokens: Mutex::new(HashMap::new()),
++        login_attempts: Mutex::new(HashMap::new()),
+         latest: RwLock::new(Vec::new()),
+     });
+     let n_nodes = state.cfg.node.len();
+@@ -204,7 +206,7 @@
+ 
+     info!("control center on https://{addr} ({n_nodes} node(s), refresh {refresh}s)");
+     axum_server::bind_rustls(addr, tls)
+-        .serve(app.into_make_service())
++        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+         .await?;
+     Ok(())
+ }
+@@ -270,16 +272,42 @@
+ 
+ async fn login(
+     State(s): State<Shared>,
++    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+     Json(r): Json<LoginReq>,
+ ) -> Result<Json<Value>, StatusCode> {
+-    let open = s.cfg.password.is_empty();
+-    let pair = ct_eq(&r.username, &s.cfg.username) && ct_eq(&r.password, &s.cfg.password);
+-    if !open && !pair {
+-        warn!("failed login for {:?}", r.username);
+-        return Err(StatusCode::UNAUTHORIZED);
+-    }
+-    let token = rand_hex();
+-    s.tokens.lock().unwrap().insert(token.clone());
++    if !s.cfg.password.is_empty() {
++        let mut attempts = s.login_attempts.lock().unwrap();
++        let now = Instant::now();
++        attempts.retain(|_, (until, _)| *until > now);
++        let ip = peer.ip();
++        if !attempts.contains_key(&ip) && attempts.len() >= 8192 {
++            return Err(StatusCode::SERVICE_UNAVAILABLE);
++        }
++        let (_, failures) = attempts
++            .entry(ip)
++            .or_insert((now + Duration::from_secs(60), 0));
++        if *failures >= 10 {
++            return Err(StatusCode::TOO_MANY_REQUESTS);
++        }
++        let pair = ct_eq(&r.username, &s.cfg.username) && ct_eq(&r.password, &s.cfg.password);
++        if !pair {
++            *failures += 1;
++            warn!("failed panel login from {ip}");
++            return Err(StatusCode::UNAUTHORIZED);
++        }
++        attempts.remove(&ip);
++    }
++    let token = rand_hex().map_err(|e| {
++        warn!("could not generate session token: {e}");
++        StatusCode::INTERNAL_SERVER_ERROR
++    })?;
++    let now = Instant::now();
++    let mut tokens = s.tokens.lock().unwrap();
++    tokens.retain(|_, expires| *expires > now);
++    if tokens.len() >= 4096 {
++        return Err(StatusCode::SERVICE_UNAVAILABLE);
++    }
++    tokens.insert(token.clone(), now + Duration::from_secs(12 * 60 * 60));
+     Ok(Json(json!({ "token": token })))
+ }
+ 
+@@ -298,9 +326,12 @@
+         .get(header::AUTHORIZATION)
+         .and_then(|v| v.to_str().ok())
+         .and_then(|v| v.strip_prefix("Bearer "));
+-    token
+-        .map(|t| s.tokens.lock().unwrap().contains(t))
+-        .unwrap_or(false)
++    token.is_some_and(|t| {
++        let mut tokens = s.tokens.lock().unwrap();
++        let now = Instant::now();
++        tokens.retain(|_, expires| *expires > now);
++        tokens.contains_key(t)
++    })
+ }
+ 
+ #[derive(Deserialize)]
+@@ -470,36 +501,35 @@
+     }
+ }
+ 
+-fn rand_bytes(n: usize) -> Vec<u8> {
++fn rand_bytes(n: usize) -> Result<Vec<u8>> {
++    use ring::rand::SecureRandom;
+     let mut b = vec![0u8; n];
+-    use std::io::Read;
+-    if std::fs::File::open("/dev/urandom")
+-        .and_then(|mut f| f.read_exact(&mut b))
+-        .is_err()
+-    {
+-        let t = std::time::SystemTime::now()
+-            .duration_since(std::time::UNIX_EPOCH)
+-            .map(|d| d.as_nanos())
+-            .unwrap_or(1)
+-            .to_be_bytes();
+-        for (i, x) in b.iter_mut().enumerate() {
+-            *x = t[i % t.len()] ^ (i as u8).wrapping_mul(31);
++    ring::rand::SystemRandom::new()
++        .fill(&mut b)
++        .map_err(|_| anyhow::anyhow!("system random source unavailable"))?;
++    Ok(b)
++}
++
++fn rand_hex() -> Result<String> {
++    Ok(rand_bytes(32)?
++        .iter()
++        .map(|x| format!("{x:02x}"))
++        .collect())
++}
++
++/// A password that survives being read aloud: no 0/O, 1/l/I.
++fn rand_pass(n: usize) -> Result<String> {
++    const ALPHA: &[u8] = b"abcdefghijkmnpqrstuvwxyzACDEFGHJKLMNPQRSTUVWXYZ23456789";
++    let mut password = String::with_capacity(n);
++    let cutoff = 256 - 256 % ALPHA.len();
++    while password.len() < n {
++        for x in rand_bytes(n - password.len())? {
++            if usize::from(x) < cutoff {
++                password.push(ALPHA[usize::from(x) % ALPHA.len()] as char);
++            }
+         }
+     }
+-    b
+-}
+-
+-fn rand_hex() -> String {
+-    rand_bytes(16).iter().map(|x| format!("{x:02x}")).collect()
+-}
+-
+-/// A password that survives being read aloud: no 0/O, 1/l/I.
+-fn rand_pass(n: usize) -> String {
+-    const ALPHA: &[u8] = b"abcdefghijkmnpqrstuvwxyzACDEFGHJKLMNPQRSTUVWXYZ23456789";
+-    rand_bytes(n)
+-        .iter()
+-        .map(|x| ALPHA[*x as usize % ALPHA.len()] as char)
+-        .collect()
++    Ok(password)
+ }
+ 
+ /// Comparison that does not return early on the first wrong byte.
+@@ -512,24 +542,30 @@
+ }
+ 
+ #[cfg(unix)]
+-fn harden(path: &str) {
+-    use std::os::unix::fs::PermissionsExt;
+-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
++fn private_config_options(options: &mut std::fs::OpenOptions) {
++    use std::os::unix::fs::OpenOptionsExt;
++    options.mode(0o600);
+ }
+ 
+ #[cfg(not(unix))]
+-fn harden(_path: &str) {}
++fn private_config_options(_options: &mut std::fs::OpenOptions) {}
+ 
+ fn init(config: &str, username: Option<&str>, password: Option<&str>, listen: &str) -> Result<()> {
+     if std::path::Path::new(config).exists() {
+         anyhow::bail!("{config} already exists — delete it first, or pass -c <other path>");
+     }
+-    let user = username
+-        .map(str::to_string)
+-        .unwrap_or_else(|| format!("rk{}", rand_pass(8)));
+-    let pass = password
+-        .map(str::to_string)
+-        .unwrap_or_else(|| rand_pass(20));
++    let user = match username {
++        Some(user) => user.to_owned(),
++        None => format!("rk{}", rand_pass(8)?),
++    };
++    let pass = match password {
++        Some(pass) => pass.to_owned(),
++        None => rand_pass(20)?,
++    };
++    let addr: SocketAddr = listen.parse().context("invalid panel listen address")?;
++    if pass.is_empty() && !addr.ip().is_loopback() {
++        anyhow::bail!("a panel bound to a non-loopback address needs a password");
++    }
+     let text = SAMPLE
+         .replace("listen = \"0.0.0.0:8443\"", &format!("listen = {listen:?}"))
+         .replace(
+@@ -537,16 +573,23 @@
+             &format!("username = {user:?}   # panel login, generated"),
+         )
+         .replace(
+-            "password = \"change-me\"          # panel password (empty = no auth; only behind a trusted network)",
+-            &format!("password = {pass:?}   # generated; empty would mean no auth at all"),
++            "password = \"change-me\"          # panel password (empty = loopback only)",
++            &format!("password = {pass:?}   # generated; empty permits loopback only"),
+         );
+     if let Some(dir) = std::path::Path::new(config).parent() {
+         if !dir.as_os_str().is_empty() {
+             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+         }
+     }
+-    std::fs::write(config, &text).with_context(|| format!("writing {config}"))?;
+-    harden(config);
++    use std::io::Write;
++    let mut options = std::fs::OpenOptions::new();
++    options.write(true).create_new(true);
++    private_config_options(&mut options);
++    let mut file = options
++        .open(config)
++        .with_context(|| format!("creating {config}"))?;
++    file.write_all(text.as_bytes())
++        .with_context(|| format!("writing {config}"))?;
+ 
+     let port = listen.rsplit(':').next().unwrap_or("8443");
+     let host = listen.rsplit_once(':').map(|(h, _)| h).unwrap_or("");
+@@ -613,3 +656,72 @@
+     println!("removed {svc}");
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn state() -> Shared {
++        Arc::new(AppState {
++            cfg: toml::from_str("username = \"user\"\npassword = \"secret\"").unwrap(),
++            tokens: Mutex::new(HashMap::new()),
++            login_attempts: Mutex::new(HashMap::new()),
++            latest: RwLock::new(Vec::new()),
++        })
++    }
++
++    #[tokio::test]
++    async fn authenticates_with_a_random_expiring_token() {
++        let state = state();
++        let peer = "127.0.0.1:34567".parse().unwrap();
++        let request = || Json(LoginReq {
++            username: "user".into(),
++            password: "secret".into(),
++        });
++        let Json(first) = login(State(state.clone()), ConnectInfo(peer), request())
++            .await
++            .unwrap();
++        let Json(second) = login(State(state.clone()), ConnectInfo(peer), request())
++            .await
++            .unwrap();
++        let token = first["token"].as_str().unwrap();
++        assert_eq!(token.len(), 64);
++        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
++        assert_ne!(first["token"], second["token"]);
++
++        let mut headers = HeaderMap::new();
++        headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
++        assert!(authed(&state, &headers));
++        state
++            .tokens
++            .lock()
++            .unwrap()
++            .insert(token.to_owned(), Instant::now() - Duration::from_secs(1));
++        assert!(!authed(&state, &headers));
++    }
++
++    #[tokio::test]
++    async fn failed_login_is_limited_per_client() {
++        let state = state();
++        let peer = "127.0.0.1:34567".parse().unwrap();
++        let failed = || Json(LoginReq {
++            username: "user".into(),
++            password: "wrong".into(),
++        });
++        for _ in 0..10 {
++            assert!(matches!(
++                login(State(state.clone()), ConnectInfo(peer), failed()).await,
++                Err(StatusCode::UNAUTHORIZED)
++            ));
++        }
++        assert!(matches!(
++            login(State(state.clone()), ConnectInfo(peer), failed()).await,
++            Err(StatusCode::TOO_MANY_REQUESTS)
++        ));
++        let other = "127.0.0.2:34567".parse().unwrap();
++        assert!(matches!(
++            login(State(state.clone()), ConnectInfo(other), failed()).await,
++            Err(StatusCode::UNAUTHORIZED)
++        ));
++    }
++}
+--- a/install.sh
++++ b/install.sh
+@@ -137,8 +137,7 @@
+ 
+ RUST_TARGET=$(gh_arch 2>/dev/null) || RUST_TARGET="${ARCH}-unknown-linux-musl"
+ 
+-# Download one release asset to /usr/local/bin, checking its sha256 when the
+-# release publishes one.
++# Download one release asset to /usr/local/bin, requiring its SHA-256 checksum.
+ fetch_release(){ # fetch_release <binary name>
+   local name="$1" tgt base asset out sum
+   tgt=$(gh_arch) || { bad "no prebuilt binary for ${B}$ARCH${R}"; return 1; }
+@@ -163,7 +162,8 @@
+       die "checksum mismatch for $asset — refusing to install it"
+     fi
+   else
+-    printf "\r  ${YEL}△${R} downloading %s ${GRY}(no published checksum)${R}\n" "$name"
++    bad "could not fetch checksum for $asset; refusing to install"
++    return 1
+   fi
+   install -m 0755 "$out" "/usr/local/bin/$name" || return 1
+   printf "\r  ${GRN}${NODE}${R} installed /usr/local/bin/%s      \n" "$name"
+@@ -447,11 +447,11 @@
+   local mine other
+   if [ "$role" = entry ]; then mine=$TMPD/rk_e.toml; other=$TMPD/rk_x.toml; else mine=$TMPD/rk_x.toml; other=$TMPD/rk_e.toml; fi
+ 
++  step "validating the config" "$BIN" check -c "$mine" || die "generated config failed validation"
++  step "validating the ${other_role}'s config" "$BIN" check -c "$other" || die "the config for the ${other_role} failed validation"
+   mkdir -p "$CFGDIR"
+-  cp "$mine" "$CFG"; chmod 600 "$CFG"
++  install -m 600 "$mine" "$CFG" || die "writing config failed"
+   ok "wrote this server's config → $CFG  (role=${B}$role${R}, carrier=${B}$carrier${R}, encryption=${B}$enc${R})"
+-  step "validating the config" "$BIN" check -c "$CFG" || die "generated config failed validation"
+-  step "validating the ${other_role}'s config" "$BIN" check -c "$other" || die "the config for the ${other_role} failed validation"
+ 
+   grep -q 'rule_file' "$CFG" && build_iran_list
+   if [ "$measure" = 1 ]; then
+@@ -520,11 +520,13 @@
+     yesno "$CFG already exists — replace it? (a .bak copy is kept)" n || return 0
+     cp "$CFG" "$CFG.bak"
+   fi
++  printf '%s\n' "$cfg" > "$TMPD/join.toml" || die "writing temporary config failed"
++  chmod 600 "$TMPD/join.toml"
++  step "validating the config" "$BIN" check -c "$TMPD/join.toml" || die "link config failed validation"
+   mkdir -p "$CFGDIR"
+-  printf '%s\n' "$cfg" > "$CFG"; chmod 600 "$CFG"
++  install -m 600 "$TMPD/join.toml" "$CFG" || die "writing config failed"
+   local role; role=$(grep -oP 'role *= *"\K[^"]+' "$CFG")
+   ok "decoded config → $CFG (role=${B}$role${R})"
+-  step "validating the config" "$BIN" check -c "$CFG" || die "link config failed validation"
+   grep -q 'rule_file' "$CFG" && build_iran_list
+   if [ -n "$measure_port" ]; then
+     run_doctor "$measure_port" 180
+--- a/scripts/fallback_test.py
++++ b/scripts/fallback_test.py
+@@ -9,6 +9,7 @@
+ #   4. blackhole the primary at start (connect hangs) -> racing brings the lanes up on quicv2 within ~2-4 s, not after the timeout
+ import asyncio, hashlib, os, random, re, socket, subprocess, sys, tempfile, threading, time
+ 
++os.environ.setdefault("RUST_LOG", "info")
+ bin_ = sys.argv[1]
+ TOK = "y5vi1yDXCE3pHH+QxG2rYLIm+GymyTQNHsZvQgTY+d0="
+ E_SEC = "XYy/JIqEm5D7gIaPT7TKhfFLQRbzOQVai2Uob5XBI9Q="; E_PEER = "gB9DNAluC10n35eTNAmiViQ7TpgF6GGGLflaevE/dHM="
+--- a/scripts/limits_test.py
++++ b/scripts/limits_test.py
+@@ -13,7 +13,7 @@
+ X_SEC = "F3pB1tEoWjqv3efHYXh5FVIP7Rdn7AWolFcumq6JK2I="; X_PEER = "XbcC/IxQ4MHEUijmoE4Av7ImvTEeA9v6yBrYS6mKdHo="
+ BACK, TUN = 5361, 7051
+ F_RATE, F_QUOTA, F_STREAM, F_FREE = 15671, 15672, 15673, 15674
+-tmp = tempfile.mkdtemp(prefix="rklim-")
++tmp = tempfile.mkdtemp(prefix="rklim-").replace(os.sep, "/")
+ ok = True
+ 
+ 
+--- a/scripts/resume_test.py
++++ b/scripts/resume_test.py
+@@ -12,6 +12,7 @@
+ #      move up to it while the streams are running — and the streams survive the move
+ import asyncio, hashlib, os, re, socket, subprocess, sys, tempfile, threading, time
+ 
++os.environ.setdefault("RUST_LOG", "info")
+ bin_ = sys.argv[1]
+ TOK = "y5vi1yDXCE3pHH+QxG2rYLIm+GymyTQNHsZvQgTY+d0="
+ E_SEC = "XYy/JIqEm5D7gIaPT7TKhfFLQRbzOQVai2Uob5XBI9Q="; E_PEER = "gB9DNAluC10n35eTNAmiViQ7TpgF6GGGLflaevE/dHM="

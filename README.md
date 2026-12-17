@@ -1,14 +1,14 @@
 # Wild GOST
 
 <p align="center">
-  <strong>Management panel for <a href="https://github.com/go-gost/gost">GOST v3</a></strong><br>
+  <strong>Management panel for <a href="https://github.com/go-gost/gost">GOST v3</a> and <a href="cores/rakhsh/README.md">Rakhsh</a></strong><br>
   Install · Tunnel · Proxy · TLS · Logs · Uninstall
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License"></a>
   <a href="https://github.com/go-gost/gost"><img src="https://img.shields.io/badge/GOST-v3-green" alt="GOST"></a>
-  <a href="docs/README.md"><img src="https://img.shields.io/badge/Docs-14_guides-informational" alt="Docs"></a>
+  <a href="docs/README.md"><img src="https://img.shields.io/badge/Docs-15_guides-informational" alt="Docs"></a>
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 
 ## فارسی
 
-پنل تعاملی لینوکس برای GOST v3. کانفیگ در `/etc/gost/config.json`.
+پنل تعاملی لینوکس برای GOST v3 و کور مستقل Rakhsh. کانفیگ GOST در `/etc/gost/config.json` است.
 
 ### نصب سریع
 
@@ -38,6 +38,10 @@ sudo wild gost
 | OS | Linux |
 | دسترسی | root |
 | ابزار | `curl` یا `wget` · `jq` · `systemctl` |
+
+### کور رخش (Rakhsh)
+
+از گزینهٔ ۱۰ منوی اصلی، یک تونل مستقیم یا معکوس بساز و با لینک خصوصی در سرور دوم Join کن. [راهنمای نصب و تونل رخش](docs/fa/15-rakhsh-core.md)
 
 ### معماری‌ها
 
@@ -137,6 +141,7 @@ Device (NAT) ══reverse dial══► Public server ──► Target
 | **7** | Logs | لاگ زنده · خطا · validate |
 | **8** | Advanced | Bypass · Admission · Limiter · API · Metrics · Raw JSON |
 | **9** | Uninstall | پاکسازی باینری، کانفیگ، decoy، nginx، هوک‌ها |
+| **10** | Rakhsh core | نصب مستقل، Create/Join و مدیریت تونل رخش |
 | **0** | Exit | خروج |
 
 #### Add → جزئیات
@@ -194,7 +199,8 @@ Device (NAT) ══reverse dial══► Public server ──► Target
 |:---|:---|
 | `/usr/local/bin/gost` | باینری |
 | `/usr/local/bin/wild` | ورود به منو |
-| `/etc/gost/config.json` | کانفیگ اصلی |
+| `/etc/gost/config.json` | کانفیگ GOST |
+| `/etc/wild-gost/rakhsh/NAME.toml` | کانفیگ هر تونل رخش |
 | `/etc/gost/wild-antifilter.json` | state Anti-Filter |
 | `/var/www/wild-gost-decoy` | decoy |
 | `/etc/nginx/.../wild-gost-*.conf` | ACME / decoy |
@@ -207,7 +213,7 @@ Device (NAT) ══reverse dial══► Public server ──► Target
 | [04 Anti-Filter](docs/fa/04-antifilter.md) | [05 MWSS](docs/fa/05-remote-forward.md) | [06 MASQUE](docs/fa/06-masque.md) |
 | [07 Proxy / Reverse](docs/fa/07-proxy-local-reverse.md) | [08 Edit / Logs](docs/fa/08-edit-logs.md) | [09 Multi-entry](docs/fa/09-multi-entry.md) |
 | [10 DNS / TUN](docs/fa/10-dns-tun-file-redirect.md) | [11 Transport](docs/fa/11-transports.md) | [12 Decoy / TLS](docs/fa/12-antifilter-extras.md) |
-| [13 Advanced](docs/fa/13-edit-advanced.md) | [14 انواع Proxy](docs/fa/14-proxy-types.md) | [فهرست](docs/README.md) |
+| [13 Advanced](docs/fa/13-edit-advanced.md) | [14 انواع Proxy](docs/fa/14-proxy-types.md) | [15 Rakhsh](docs/fa/15-rakhsh-core.md) |
 
 هستهٔ پروتکل‌ها: [gost.run](https://gost.run)
 
@@ -215,7 +221,7 @@ Device (NAT) ══reverse dial══► Public server ──► Target
 
 ## English
 
-Interactive Linux panel for GOST v3. Config lives in `/etc/gost/config.json`.
+Interactive Linux panel for GOST v3 and the independent Rakhsh core. The GOST config lives in `/etc/gost/config.json`.
 
 ### Quick install
 
@@ -232,6 +238,10 @@ sudo wild gost
 | OS | Linux |
 | Access | root |
 | Tools | `curl` or `wget` · `jq` · `systemctl` |
+
+### Rakhsh core
+
+Open main menu option 10 to create a direct or reverse tunnel and join the second server using a private setup link. [Rakhsh installation and tunnel guide](docs/en/15-rakhsh-core.md)
 
 ### Architectures
 
@@ -331,6 +341,7 @@ Menu: `2 → 8` · Docs: [10](docs/en/10-dns-tun-file-redirect.md)
 | **7** | Logs | Live · errors · validate |
 | **8** | Advanced | Bypass · Admission · Limiter · API · Metrics · Raw JSON |
 | **9** | Uninstall | Wipe binary, config, decoy, nginx, hooks |
+| **10** | Rakhsh core | Independent install, Create/Join and tunnel management |
 | **0** | Exit | Quit |
 
 #### Add → detail
@@ -388,7 +399,8 @@ Both ends share the same transport · WS/WSS/MWSS share the same path.
 |:---|:---|
 | `/usr/local/bin/gost` | Binary |
 | `/usr/local/bin/wild` | Menu entry |
-| `/etc/gost/config.json` | Main config |
+| `/etc/gost/config.json` | GOST config |
+| `/etc/wild-gost/rakhsh/NAME.toml` | Rakhsh tunnel config |
 | `/etc/gost/wild-antifilter.json` | Anti-Filter state |
 | `/var/www/wild-gost-decoy` | Decoy |
 | `/etc/nginx/.../wild-gost-*.conf` | ACME / decoy |
@@ -401,7 +413,7 @@ Both ends share the same transport · WS/WSS/MWSS share the same path.
 | [04 Anti-Filter](docs/en/04-antifilter.md) | [05 MWSS](docs/en/05-remote-forward.md) | [06 MASQUE](docs/en/06-masque.md) |
 | [07 Proxy / Reverse](docs/en/07-proxy-local-reverse.md) | [08 Edit / Logs](docs/en/08-edit-logs.md) | [09 Multi-entry](docs/en/09-multi-entry.md) |
 | [10 DNS / TUN](docs/en/10-dns-tun-file-redirect.md) | [11 Transports](docs/en/11-transports.md) | [12 Decoy / TLS](docs/en/12-antifilter-extras.md) |
-| [13 Advanced](docs/en/13-edit-advanced.md) | [14 Proxy types](docs/en/14-proxy-types.md) | [Index](docs/README.md) |
+| [13 Advanced](docs/en/13-edit-advanced.md) | [14 Proxy types](docs/en/14-proxy-types.md) | [15 Rakhsh](docs/en/15-rakhsh-core.md) |
 
 Protocol reference: [gost.run](https://gost.run)
 
