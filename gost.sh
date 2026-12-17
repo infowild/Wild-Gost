@@ -1250,23 +1250,58 @@ setup_reverse_relay_control() {
 
 setup_reverse_relay_node() {
     require_gost || return 1
+    local mode="${1:-single}"
     echo "--- Reverse Relay + MWSS node (foreign server) ---"
     local name control_addr port target chain_name node_name started svc ch services chains attempt
+    local raw_ports ports_json protocol_choice kind protocol expected missing logs confirmed
+    local i
+    local -a public_ports=() targets=() reverse_types=(rtcp)
     prompt_config_name "Name" "reverse-usa" || return 0
     name="$REPLY_VALUE"
     prompt_or_back "Iran control host:port (e.g. 95.38.198.158:9443)" || return 0
     control_addr="$REPLY_VALUE"
     validate_forward_address "$control_addr" || return 1
-    prompt_or_back "Public TCP port to bind on Iran [7443]" || return 0
-    port="${REPLY_VALUE:-7443}"
-    if ! valid_port_number "$port"; then
-        echo "Invalid public port." >&2
-        return 1
+
+    if [ "$mode" = "multi" ]; then
+        echo "1) TCP  2) UDP  3) TCP + UDP  0) Back"
+        read -r -p "Protocols [3]: " protocol_choice || return 1
+        protocol_choice="${protocol_choice:-3}"
+        is_back_choice "$protocol_choice" && return 0
+        case "$protocol_choice" in
+            1) reverse_types=(rtcp) ;;
+            2) reverse_types=(rudp) ;;
+            3) reverse_types=(rtcp rudp) ;;
+            *) echo "Invalid protocol." >&2; return 1 ;;
+        esac
+        prompt_or_back "Public ports on Iran, comma-separated [7443]" || return 0
+        raw_ports="${REPLY_VALUE:-7443}"
+        ports_json=$(jq -cne --arg ports "$raw_ports" '
+            $ports | split(",") | map(gsub("^\\s+|\\s+$"; "")) |
+            if all(.[]; test("^[0-9]{1,5}$") and (tonumber >= 1 and tonumber <= 65535))
+            then map(tonumber) else error("Invalid public port list") end |
+            if length == (unique | length) then . else error("Duplicate public ports") end
+        ') || return 1
+        mapfile -t public_ports < <(jq -r '.[]' <<< "$ports_json")
+    else
+        prompt_or_back "Public TCP port to bind on Iran [7443]" || return 0
+        port="${REPLY_VALUE:-7443}"
+        if ! valid_port_number "$port"; then
+            echo "Invalid public port." >&2
+            return 1
+        fi
+        public_ports+=("$((10#$port))")
     fi
-    port=$((10#$port))
-    prompt_or_back "Local target on this server [127.0.0.1:$port]" || return 0
-    target="${REPLY_VALUE:-127.0.0.1:$port}"
-    validate_forward_address "$target" || return 1
+
+    for port in "${public_ports[@]}"; do
+        if [ "$mode" = "multi" ]; then
+            prompt_or_back "Local target for Iran port $port [127.0.0.1:$port]" || return 0
+        else
+            prompt_or_back "Local target on this server [127.0.0.1:$port]" || return 0
+        fi
+        target="${REPLY_VALUE:-127.0.0.1:$port}"
+        validate_forward_address "$target" || return 1
+        targets+=("$target")
+    done
     prompt_websocket_path || return 1
     echo "Use the same authentication as the Iran control service."
     prompt_auth || return 1
@@ -1275,34 +1310,57 @@ setup_reverse_relay_node() {
         return 1
     fi
 
-    chain_name="chain-${name}-rtcp-${port}"
-    node_name="${name}-rtcp-${port}-control"
+    if [ "$mode" = "multi" ]; then
+        chain_name="chain-${name}-reverse-${public_ports[0]}"
+        node_name="${name}-reverse-${public_ports[0]}-control"
+    else
+        chain_name="chain-${name}-rtcp-${public_ports[0]}"
+        node_name="${name}-rtcp-${public_ports[0]}-control"
+    fi
     ch=$(build_chain_json "$chain_name" relay "$control_addr" "$USERNAME" "$PASSWORD" mwss "$WS_PATH" "") || return 1
     ch=$(jq --arg n "$node_name" '.hops[0].nodes[0].name = $n' <<< "$ch") || return 1
-    # Explicit IPv4 wildcard avoids ambiguous ":port" parsing by older RTCP listeners.
-    svc=$(jq -n --arg n "${name}-rtcp-${port}" --arg a "0.0.0.0:$port" \
-        --arg c "$chain_name" --arg t "$target" --arg group "$name" \
-        '{name:$n,addr:$a,handler:{type:"rtcp"},listener:{type:"rtcp",chain:$c},
-          forwarder:{nodes:[{name:"target",addr:$t}]},metadata:{wildName:$group,role:"reverse-relay-node"}}') || return 1
     chains=$(jq -cn --argjson c "$ch" '[$c]') || return 1
-    services=$(jq -cn --argjson s "$svc" '[$s]') || return 1
+    services='[]'
+    expected='[]'
+    for i in "${!public_ports[@]}"; do
+        port="${public_ports[$i]}"
+        target="${targets[$i]}"
+        for kind in "${reverse_types[@]}"; do
+            protocol="${kind#r}"
+            # Explicit IPv4 wildcard avoids ambiguous ":port" parsing in older RTCP/RUDP listeners.
+            svc=$(jq -n --arg n "${name}-${kind}-${port}" --arg a "0.0.0.0:$port" \
+                --arg c "$chain_name" --arg t "$target" --arg group "$name" --arg kind "$kind" \
+                '{name:$n,addr:$a,handler:{type:$kind},listener:{type:$kind,chain:$c},
+                  forwarder:{nodes:[{name:"target",addr:$t}]},metadata:{wildName:$group,role:"reverse-relay-node"}}') || return 1
+            services=$(jq -c --argjson svc "$svc" '. + [$svc]' <<< "$services") || return 1
+            expected=$(jq -c --arg p "$port" --arg proto "$protocol" --arg target "$target" \
+                '. + [{port:$p,protocol:$proto,target:$target}]' <<< "$expected") || return 1
+        done
+    done
+
     started=$(date '+%Y-%m-%d %H:%M:%S')
     apply_forwarding_config remote "" append_entry_config 1 "$chains" "$services" || return 1
 
-    # RTCP listens on Iran, so checking the foreign server's local sockets is incorrect.
+    # Remote bind readiness is visible in the connector log, not in the foreign host's sockets.
+    missing="$expected"
     for attempt in {1..5}; do
-        if journalctl -u gost --since "$started" -o cat --no-pager 2>/dev/null |
-            jq -Rne --arg node "$node_name" --arg p "$port" '
-                any(inputs | fromjson?; .node == $node and
-                    ((.msg // "") | startswith("bind on ") and endswith(":" + $p + "/tcp OK")))
-            ' >/dev/null; then
-            echo -e "${GREEN}Reverse bind confirmed on Iran :$port/TCP -> $target.${NC}"
-            return 0
-        fi
+        logs=$(journalctl -u gost --since "$started" -o cat --no-pager 2>/dev/null) || break
+        missing=$(jq -Rnc --arg node "$node_name" --argjson expected "$expected" '
+            [inputs | fromjson? | select(.node == $node) | (.msg // "")] as $messages |
+            $expected | map(. as $binding | select(
+                any($messages[]; startswith("bind on ") and
+                    endswith(":" + $binding.port + "/" + $binding.protocol + " OK")) | not))
+        ' <<< "$logs") || { missing="$expected"; break; }
+        [ "$missing" = '[]' ] && break
         sleep 1
     done
-    echo -e "${YELLOW}Reverse node saved and GOST running, but remote bind has not yet been confirmed.${NC}"
-    echo "GOST will retry. Check the node logs and 'ss -lntp' on Iran for port $port."
+    confirmed=$(jq -cn --argjson expected "$expected" --argjson missing "$missing" '$expected - $missing') || return 1
+    jq -r '.[] | "Reverse bind confirmed on Iran :\(.port)/\(.protocol|ascii_upcase) -> \(.target)"' <<< "$confirmed"
+    if [ "$missing" != '[]' ]; then
+        echo -e "${YELLOW}Reverse node saved and GOST running. These remote binds are not yet confirmed:${NC}"
+        jq -r '.[] | "  Iran :\(.port)/\(.protocol|ascii_upcase) -> \(.target)"' <<< "$missing"
+        echo "GOST will retry. Check the node logs and 'ss -lntup' on Iran."
+    fi
 }
 
 setup_reverse_tunnel_menu() {
@@ -1312,6 +1370,7 @@ setup_reverse_tunnel_menu() {
         echo -e "2) Client (behind NAT)"
         echo -e "3) Reverse Relay + MWSS control (Iran)"
         echo -e "4) Reverse Relay + MWSS node (foreign server, TCP)"
+        echo -e "5) Reverse Relay + MWSS multi-port node (foreign server, TCP/UDP)"
         echo -e "0) Back"
         read -p "Choice: " c
         case $c in
@@ -1319,6 +1378,7 @@ setup_reverse_tunnel_menu() {
             2) setup_reverse_tunnel_client ;;
             3) setup_reverse_relay_control ;;
             4) setup_reverse_relay_node ;;
+            5) setup_reverse_relay_node multi ;;
             0|q|Q|b|B) return 0 ;;
             *) echo -e "${RED}Invalid!${NC}" ;;
         esac
