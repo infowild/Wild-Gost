@@ -1377,6 +1377,80 @@ setup_reverse_relay_node() {
     fi
 }
 
+# A shared MWSS dialer uses one TCP transport per upstream address.
+# Keep TCP and UDP for the same public port together and isolate different ports.
+setup_reverse_relay_split_connections() {
+    require_gost || return 1
+    echo "--- Optimize existing Reverse Relay + MWSS connections (foreign server) ---"
+    local staged backup before after answer
+    staged=$(mktemp "${CONFIG_FILE}.XXXXXX") || return 1
+    if ! jq -e '
+        def reverse_service:
+            (.listener.type == "rtcp" or .listener.type == "rudp") and
+            .handler.type == .listener.type and
+            (.listener.chain | type == "string") and
+            (.addr | type == "string");
+        def mwss_relay_chain:
+            ((.hops // []) | length) == 1 and
+            ((.hops[0].nodes // []) | length) == 1 and
+            .hops[0].nodes[0].connector.type == "relay" and
+            .hops[0].nodes[0].dialer.type == "mwss";
+        . as $config |
+        [
+            $config.chains[]? | select(mwss_relay_chain) |
+            . as $chain |
+            ([$config.services[]? | select(reverse_service and .listener.chain == $chain.name) | .addr]
+                | unique) as $addresses |
+            select(($addresses | length) > 1) |
+            {chain: $chain, addresses: $addresses}
+        ] as $plans |
+        reduce $plans[] as $plan (.;
+            reduce $plan.addresses[1:][] as $addr (.;
+                ($addr | gsub("[^A-Za-z0-9_.-]"; "-")) as $suffix |
+                ($plan.chain.name + "-independent-" + $suffix) as $new_name |
+                if any(.chains[]?; .name == $new_name) then
+                    error("Chain name already exists: " + $new_name)
+                else
+                    .chains += [($plan.chain | .name = $new_name |
+                        .hops[0].nodes[0].name = ($new_name + "-node"))] |
+                    (.services[] | select(reverse_service and .listener.chain == $plan.chain.name
+                        and .addr == $addr) | .listener.chain) = $new_name
+                end
+            )
+        )
+    ' "$CONFIG_FILE" > "$staged"; then
+        rm -f "$staged"
+        return 1
+    fi
+    before=$(jq '(.chains // []) | length' "$CONFIG_FILE") || { rm -f "$staged"; return 1; }
+    after=$(jq '(.chains // []) | length' "$staged") || { rm -f "$staged"; return 1; }
+    if [ "$after" -eq "$before" ]; then
+        rm -f "$staged"
+        echo "No eligible shared multi-port Reverse Relay + MWSS chains were found."
+        return 0
+    fi
+    echo "Will add $((after - before)) independent MWSS TCP transports, keeping existing public ports and targets."
+    echo "Restarting GOST on this server briefly interrupts its active connections."
+    read -r -p "Apply this change? (y/n) [n]: " answer || { rm -f "$staged"; return 1; }
+    if [[ "$answer" != [yY] ]]; then
+        rm -f "$staged"
+        return 0
+    fi
+    backup=$(mktemp "${CONFIG_FILE}.before-mwss-split.XXXXXX") || { rm -f "$staged"; return 1; }
+    if ! cat "$CONFIG_FILE" > "$backup"; then
+        rm -f "$staged" "$backup"
+        return 1
+    fi
+    if ! apply_forwarding_config remote "" mv -f "$staged" "$CONFIG_FILE"; then
+        rm -f "$staged"
+        echo "Previous configuration backup: $backup" >&2
+        return 1
+    fi
+    echo -e "${GREEN}Independent MWSS connections configured. GOST will reconnect its remote binds.${NC}"
+    echo "Verify the public ports on Iran and repeat your download test."
+    echo "Previous configuration backup: $backup"
+}
+
 setup_reverse_tunnel_menu() {
     while true; do
         echo -e "\n${CYAN}--- Reverse Tunnel ---${NC}"
@@ -1385,6 +1459,7 @@ setup_reverse_tunnel_menu() {
         echo -e "3) Reverse Relay + MWSS control (Iran)"
         echo -e "4) Reverse Relay + MWSS node (foreign server, TCP)"
         echo -e "5) Reverse Relay + MWSS multi-port node (foreign server, TCP/UDP)"
+        echo -e "6) Optimize existing Reverse MWSS (independent connection per port, foreign server)"
         echo -e "0) Back"
         read -p "Choice: " c
         case $c in
@@ -1393,6 +1468,7 @@ setup_reverse_tunnel_menu() {
             3) setup_reverse_relay_control ;;
             4) setup_reverse_relay_node ;;
             5) setup_reverse_relay_node multi ;;
+            6) setup_reverse_relay_split_connections ;;
             0|q|Q|b|B) return 0 ;;
             *) echo -e "${RED}Invalid!${NC}" ;;
         esac
