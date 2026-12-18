@@ -1262,12 +1262,21 @@ setup_reverse_relay_control() {
     echo "Allow this control port from the foreign server and create its Reverse Relay node."
 }
 
+parse_reverse_port_list() {
+    jq -cne --arg ports "$1" '
+        $ports | split(",") | map(gsub("^\\s+|\\s+$"; "")) |
+        if all(.[]; test("^[0-9]{1,5}$") and (tonumber >= 1 and tonumber <= 65535))
+        then map(tonumber) else error("Invalid port list") end |
+        if length == (unique | length) then . else error("Duplicate ports") end
+    '
+}
+
 setup_reverse_relay_node() {
     require_gost || return 1
     local mode="${1:-single}"
     echo "--- Reverse Relay + MWSS node (foreign server) ---"
     local name control_addr port target chain_name node_name started svc ch services chains attempt
-    local raw_ports ports_json protocol_choice kind protocol expected missing logs confirmed
+    local raw_ports ports_json protocol_choice kind protocol expected missing logs confirmed bind_addr port_chain
     local i
     local -a public_ports=() targets=() reverse_types=(rtcp)
     prompt_config_name "Name" "reverse-usa" || return 0
@@ -1276,7 +1285,7 @@ setup_reverse_relay_node() {
     control_addr="$REPLY_VALUE"
     validate_forward_address "$control_addr" || return 1
 
-    if [ "$mode" = "multi" ]; then
+    if [[ "$mode" == multi || "$mode" == parallel ]]; then
         echo "1) TCP  2) UDP  3) TCP + UDP  0) Back"
         read -r -p "Protocols [3]: " protocol_choice || return 1
         protocol_choice="${protocol_choice:-3}"
@@ -1287,15 +1296,19 @@ setup_reverse_relay_node() {
             3) reverse_types=(rtcp rudp) ;;
             *) echo "Invalid protocol." >&2; return 1 ;;
         esac
-        prompt_or_back "Public ports on Iran, comma-separated [7443]" || return 0
-        raw_ports="${REPLY_VALUE:-7443}"
-        ports_json=$(jq -cne --arg ports "$raw_ports" '
-            $ports | split(",") | map(gsub("^\\s+|\\s+$"; "")) |
-            if all(.[]; test("^[0-9]{1,5}$") and (tonumber >= 1 and tonumber <= 65535))
-            then map(tonumber) else error("Invalid public port list") end |
-            if length == (unique | length) then . else error("Duplicate public ports") end
-        ') || return 1
+        if [ "$mode" = "parallel" ]; then
+            prompt_or_back "Private loopback backend ports on Iran, comma-separated [18441,18442]" || return 0
+            raw_ports="${REPLY_VALUE:-18441,18442}"
+        else
+            prompt_or_back "Public ports on Iran, comma-separated [7443]" || return 0
+            raw_ports="${REPLY_VALUE:-7443}"
+        fi
+        ports_json=$(parse_reverse_port_list "$raw_ports") || return 1
         mapfile -t public_ports < <(jq -r '.[]' <<< "$ports_json")
+        if [ "$mode" = "parallel" ] && [ "${#public_ports[@]}" -lt 2 ]; then
+            echo "Parallel mode requires at least two distinct backend ports." >&2
+            return 1
+        fi
     else
         prompt_or_back "Public TCP port to bind on Iran [7443]" || return 0
         port="${REPLY_VALUE:-7443}"
@@ -1306,16 +1319,23 @@ setup_reverse_relay_node() {
         public_ports+=("$((10#$port))")
     fi
 
-    for port in "${public_ports[@]}"; do
-        if [ "$mode" = "multi" ]; then
-            prompt_or_back "Local target for Iran port $port [127.0.0.1:$port]" || return 0
-        else
-            prompt_or_back "Local target on this server [127.0.0.1:$port]" || return 0
-        fi
-        target="${REPLY_VALUE:-127.0.0.1:$port}"
+    if [ "$mode" = "parallel" ]; then
+        prompt_or_back "Single local target for all backends [127.0.0.1:7443]" || return 0
+        target="${REPLY_VALUE:-127.0.0.1:7443}"
         validate_forward_address "$target" || return 1
-        targets+=("$target")
-    done
+        for port in "${public_ports[@]}"; do targets+=("$target"); done
+    else
+        for port in "${public_ports[@]}"; do
+            if [ "$mode" = "multi" ]; then
+                prompt_or_back "Local target for Iran port $port [127.0.0.1:$port]" || return 0
+            else
+                prompt_or_back "Local target on this server [127.0.0.1:$port]" || return 0
+            fi
+            target="${REPLY_VALUE:-127.0.0.1:$port}"
+            validate_forward_address "$target" || return 1
+            targets+=("$target")
+        done
+    fi
     prompt_websocket_path || return 1
     echo "Use the same authentication as the Iran control service."
     prompt_auth || return 1
@@ -1324,31 +1344,49 @@ setup_reverse_relay_node() {
         return 1
     fi
 
-    if [ "$mode" = "multi" ]; then
-        chain_name="chain-${name}-reverse-${public_ports[0]}"
-        node_name="${name}-reverse-${public_ports[0]}-control"
-    else
-        chain_name="chain-${name}-rtcp-${public_ports[0]}"
-        node_name="${name}-rtcp-${public_ports[0]}-control"
-    fi
+    case "$mode" in
+        multi)
+            chain_name="chain-${name}-reverse-${public_ports[0]}"
+            node_name="${name}-reverse-${public_ports[0]}-control" ;;
+        parallel)
+            chain_name="chain-${name}-parallel-${public_ports[0]}"
+            node_name="${name}-parallel-${public_ports[0]}-control" ;;
+        *)
+            chain_name="chain-${name}-rtcp-${public_ports[0]}"
+            node_name="${name}-rtcp-${public_ports[0]}-control" ;;
+    esac
     ch=$(build_chain_json "$chain_name" relay "$control_addr" "$USERNAME" "$PASSWORD" mwss "$WS_PATH" "") || return 1
     ch=$(jq --arg n "$node_name" '.hops[0].nodes[0].name = $n' <<< "$ch") || return 1
-    chains=$(jq -cn --argjson c "$ch" '[$c]') || return 1
+    if [ "$mode" = "parallel" ]; then
+        chains='[]'
+    else
+        chains=$(jq -cn --argjson c "$ch" '[$c]') || return 1
+    fi
     services='[]'
     expected='[]'
     for i in "${!public_ports[@]}"; do
         port="${public_ports[$i]}"
         target="${targets[$i]}"
+        bind_addr="0.0.0.0:$port"
+        if [ "$mode" = "parallel" ]; then
+            # Each private backend uses its own dialer and MWSS TCP connection.
+            bind_addr="127.0.0.1:$port"
+            chain_name="chain-${name}-parallel-$port"
+            node_name="${name}-parallel-${port}-control"
+            port_chain=$(jq --arg c "$chain_name" --arg n "$node_name" \
+                '.name = $c | .hops[0].nodes[0].name = $n' <<< "$ch") || return 1
+            chains=$(jq -c --argjson c "$port_chain" '. + [$c]' <<< "$chains") || return 1
+        fi
         for kind in "${reverse_types[@]}"; do
             protocol="${kind#r}"
-            # Explicit IPv4 wildcard avoids ambiguous ":port" parsing in older RTCP/RUDP listeners.
-            svc=$(jq -n --arg n "${name}-${kind}-${port}" --arg a "0.0.0.0:$port" \
+            # Explicit IPv4 addresses avoid ambiguous ":port" parsing in older RTCP/RUDP listeners.
+            svc=$(jq -n --arg n "${name}-${kind}-${port}" --arg a "$bind_addr" \
                 --arg c "$chain_name" --arg t "$target" --arg group "$name" --arg kind "$kind" \
                 '{name:$n,addr:$a,handler:{type:$kind},listener:{type:$kind,chain:$c},
                   forwarder:{nodes:[{name:"target",addr:$t}]},metadata:{wildName:$group,role:"reverse-relay-node"}}') || return 1
             services=$(jq -c --argjson svc "$svc" '. + [$svc]' <<< "$services") || return 1
-            expected=$(jq -c --arg p "$port" --arg proto "$protocol" --arg target "$target" \
-                '. + [{port:$p,protocol:$proto,target:$target}]' <<< "$expected") || return 1
+            expected=$(jq -c --arg p "$port" --arg proto "$protocol" --arg target "$target" --arg node "$node_name" \
+                '. + [{port:$p,protocol:$proto,target:$target,node:$node}]' <<< "$expected") || return 1
         done
     done
 
@@ -1359,11 +1397,12 @@ setup_reverse_relay_node() {
     missing="$expected"
     for attempt in {1..5}; do
         logs=$(journalctl -u gost --since "$started" -o cat --no-pager 2>/dev/null) || break
-        missing=$(jq -Rnc --arg node "$node_name" --argjson expected "$expected" '
-            [inputs | fromjson? | select(.node == $node) | (.msg // "")] as $messages |
+        missing=$(jq -Rnc --argjson expected "$expected" '
+            [inputs | fromjson?] as $messages |
             $expected | map(. as $binding | select(
-                any($messages[]; startswith("bind on ") and
-                    endswith(":" + $binding.port + "/" + $binding.protocol + " OK")) | not))
+                any($messages[]; .node == $binding.node and
+                    ((.msg // "") | startswith("bind on ") and
+                    endswith(":" + $binding.port + "/" + $binding.protocol + " OK"))) | not))
         ' <<< "$logs") || { missing="$expected"; break; }
         [ "$missing" = '[]' ] && break
         sleep 1
@@ -1451,6 +1490,109 @@ setup_reverse_relay_split_connections() {
     echo "Previous configuration backup: $backup"
 }
 
+# Check loopback binds created by the matching foreign node.
+parallel_reverse_backend_ready() {
+    local backend_port="$1" kind host_sockets
+    shift
+    host_sockets=$(ss -H -lntu "sport = :$backend_port") || return 1
+    for kind in "$@"; do
+        awk -v proto="$kind" -v port="$backend_port" '
+            $1 == proto && ($5 == "127.0.0.1:" port || $5 == "[::ffff:127.0.0.1]:" port) { found=1 }
+            END { exit !found }
+        ' <<< "$host_sockets" || return 1
+    done
+}
+
+# Distribute client connections across private reverse backends on Iran.
+setup_reverse_relay_parallel_entry() {
+    require_gost || return 1
+    echo "--- Parallel Reverse MWSS public entry (Iran) ---"
+    echo "Create the matching private backends on the foreign server first."
+    local name port protocol_choice raw_ports ports_json nodes kind services svc staged p answer attempt ready
+    local -a kinds=() backend_ports=()
+    prompt_config_name "Name" "parallel-entry" || return 0
+    name="$REPLY_VALUE"
+    prompt_or_back "Public port on Iran [17443]" || return 0
+    port="${REPLY_VALUE:-17443}"
+    validate_listen_port "$port" || return 1
+    port=$((10#$port))
+    echo "1) TCP  2) UDP  3) TCP + UDP  0) Back"
+    read -r -p "Protocols [3]: " protocol_choice || return 1
+    protocol_choice="${protocol_choice:-3}"
+    is_back_choice "$protocol_choice" && return 0
+    case "$protocol_choice" in
+        1) kinds=(tcp) ;;
+        2) kinds=(udp) ;;
+        3) kinds=(tcp udp) ;;
+        *) echo "Invalid protocol." >&2; return 1 ;;
+    esac
+    validate_forwarding_socket "$protocol_choice" "$port" || return 1
+    prompt_or_back "Private backend ports on Iran, comma-separated [18441,18442]" || return 0
+    raw_ports="${REPLY_VALUE:-18441,18442}"
+    ports_json=$(parse_reverse_port_list "$raw_ports") || return 1
+    mapfile -t backend_ports < <(jq -r '.[]' <<< "$ports_json")
+    if [ "${#backend_ports[@]}" -lt 2 ]; then
+        echo "Parallel mode requires at least two distinct backend ports." >&2
+        return 1
+    fi
+    for p in "${backend_ports[@]}"; do
+        if [ "$p" -eq "$port" ]; then
+            echo "A private backend cannot use the public entry port." >&2
+            return 1
+        fi
+        if command -v ss >/dev/null 2>&1 &&
+           ! parallel_reverse_backend_ready "$p" "${kinds[@]}"; then
+            echo "Missing private backend 127.0.0.1:$p for ${kinds[*]}. Start the foreign backends and retry." >&2
+            return 1
+        fi
+    done
+
+    echo "Creating the public entry restarts GOST on Iran and briefly reconnects all existing reverse tunnels."
+    read -r -p "Create public entry and restart GOST? (y/n) [n]: " answer || return 1
+    [[ "$answer" == [yY] ]] || return 0
+    nodes=$(jq -cn --argjson ports "$ports_json" \
+        '$ports | map({name:("backend-" + tostring),addr:("127.0.0.1:" + tostring)})') || return 1
+    services='[]'
+    for kind in "${kinds[@]}"; do
+        svc=$(jq -n --arg n "${name}-${kind}-${port}" --arg a ":$port" --arg kind "$kind" \
+            --arg group "$name" --argjson nodes "$nodes" \
+            '{name:$n,addr:$a,handler:{type:$kind},listener:{type:$kind},
+              forwarder:{nodes:$nodes,selector:{strategy:"round",maxFails:1,failTimeout:"10s"}},
+              metadata:{wildName:$group,role:"reverse-relay-parallel-entry"}}') || return 1
+        services=$(jq -c --argjson svc "$svc" '. + [$svc]' <<< "$services") || return 1
+    done
+    staged=$(mktemp "${CONFIG_FILE}.XXXXXX") || return 1
+    if ! jq -e --argjson entries "$services" '
+        .services = ((.services // []) + $entries) |
+        if (.services | map(.name) | length == (unique | length)) then .
+        else error("Duplicate service name") end
+    ' "$CONFIG_FILE" > "$staged"; then
+        rm -f "$staged"
+        return 1
+    fi
+    if ! apply_forwarding_config "$protocol_choice" "$port" mv -f "$staged" "$CONFIG_FILE"; then
+        rm -f "$staged"
+        return 1
+    fi
+    echo -e "${GREEN}Public entry :$port configured for ${#backend_ports[@]} private reverse backends.${NC}"
+    echo "Each client connection uses one backend. Multiple client connections can use different backends."
+    if command -v ss >/dev/null 2>&1; then
+        for attempt in {1..10}; do
+            ready=1
+            for p in "${backend_ports[@]}"; do
+                parallel_reverse_backend_ready "$p" "${kinds[@]}" || ready=0
+            done
+            if [ "$ready" -eq 1 ]; then
+                echo -e "${GREEN}All private backend binds confirmed after restart.${NC}"
+                return 0
+            fi
+            sleep 1
+        done
+        echo -e "${YELLOW}Public listener is up. Waiting for one or more foreign backends to reconnect.${NC}"
+        echo "Check the foreign GOST logs and 'ss -lntup' on Iran before directing users to this port."
+    fi
+}
+
 setup_reverse_tunnel_menu() {
     while true; do
         echo -e "\n${CYAN}--- Reverse Tunnel ---${NC}"
@@ -1460,6 +1602,8 @@ setup_reverse_tunnel_menu() {
         echo -e "4) Reverse Relay + MWSS node (foreign server, TCP)"
         echo -e "5) Reverse Relay + MWSS multi-port node (foreign server, TCP/UDP)"
         echo -e "6) Optimize existing Reverse MWSS (independent connection per port, foreign server)"
+        echo -e "7) Parallel Reverse MWSS backends (foreign server, private ports)"
+        echo -e "8) Parallel Reverse MWSS public entry (Iran)"
         echo -e "0) Back"
         read -p "Choice: " c
         case $c in
@@ -1469,6 +1613,8 @@ setup_reverse_tunnel_menu() {
             4) setup_reverse_relay_node ;;
             5) setup_reverse_relay_node multi ;;
             6) setup_reverse_relay_split_connections ;;
+            7) setup_reverse_relay_node parallel ;;
+            8) setup_reverse_relay_parallel_entry ;;
             0|q|Q|b|B) return 0 ;;
             *) echo -e "${RED}Invalid!${NC}" ;;
         esac
